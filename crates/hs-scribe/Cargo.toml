@@ -37,6 +37,9 @@ serde_json = { workspace = true }
 tracing = "0.1"
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["multipart", "stream"] }
+# The version reqwest 0.12 speaks through: its error type says when a
+# connection closed before the answer.
+hyper = { version = "1", features = ["client", "http1"] }
 figment = { workspace = true }
 dirs = "6"
 hs-common = { workspace = true, features = ["service", "storage-s3", "events-nats", "logging", "catalog", "auth", "catch-panic", "boxes"] }

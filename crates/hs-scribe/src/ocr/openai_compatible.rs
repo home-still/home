@@ -194,13 +194,21 @@ fn rejects_the_request(status: reqwest::StatusCode) -> bool {
 /// Inspect a `reqwest::Error` chain for io-layer kinds that indicate the
 /// VLM backend is momentarily unable to accept the request, not that the
 /// request itself is malformed. Connect, request-builder I/O (TCP RST
-/// during write), timeout, and broken-pipe all qualify.
+/// during write), timeout, and broken-pipe all qualify, and so does a
+/// connection closed before any answer: a server ends an idle one at the
+/// moment the pool hands it out again, as `llama-server` does with no
+/// proxy before it.
 fn is_retriable_transport(err: &reqwest::Error) -> bool {
     if err.is_connect() || err.is_timeout() {
         return true;
     }
     let mut src: Option<&(dyn std::error::Error + 'static)> = err.source();
     while let Some(e) = src {
+        if e.downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return true;
+        }
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
             use std::io::ErrorKind::*;
             return matches!(
@@ -720,6 +728,16 @@ mod tests {
     /// A VLM stand-in on loopback that answers every request with `status`
     /// and `body`.
     async fn backend_answering(status: &str, body: &str) -> OpenAiBackend {
+        backend_hanging_up_first(0, status, body).await
+    }
+
+    /// The same, but the first `unanswered` requests are read and their
+    /// connections closed without a word.
+    async fn backend_hanging_up_first(
+        unanswered: usize,
+        status: &str,
+        body: &str,
+    ) -> OpenAiBackend {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -728,11 +746,15 @@ mod tests {
             body.len()
         );
         tokio::spawn(async move {
-            loop {
+            for nth in 0.. {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
-                let reply = reply.clone();
+                let reply = if nth < unanswered {
+                    String::new()
+                } else {
+                    reply.clone()
+                };
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 256 * 1024];
                     let mut got = 0;
@@ -779,6 +801,16 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_connection_closes_unanswered_is_asked_again() {
+        let completion = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"read\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let backend = backend_hanging_up_first(1, "200 OK", completion).await;
+        assert_eq!(backend.recognize(b"jpeg").await.unwrap(), "read");
     }
 
     #[tokio::test]
