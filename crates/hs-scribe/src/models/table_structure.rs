@@ -184,6 +184,8 @@ impl TableStructureRecognizer {
                     .build()
                     .error_on_failure()])
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+        } else {
+            builder = super::on_cpu(builder)?;
         }
 
         let session = builder

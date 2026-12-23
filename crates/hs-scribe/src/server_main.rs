@@ -96,6 +96,9 @@ async fn async_main() -> Result<()> {
     // fails the start if the Legacy pipeline cannot be built.
     let state = Arc::new(ServerState::new(config)?);
 
+    #[cfg(target_os = "macos")]
+    tokio::spawn(hs_scribe::renewal::end_when_grown(Arc::clone(&state)));
+
     let addr = format!("{}:{}", args.host, args.port);
     tracing::info!("Listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
