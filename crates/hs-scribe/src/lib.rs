@@ -27,6 +27,8 @@ pub mod ocr;
 pub mod pipeline;
 #[cfg(feature = "server")]
 pub mod reading_order;
+#[cfg(all(feature = "server", target_os = "macos"))]
+pub mod renewal;
 #[cfg(feature = "server")]
 pub mod server;
 #[cfg(feature = "server")]

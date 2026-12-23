@@ -740,6 +740,17 @@ async fn receive_pdf_bytes(
     Ok(pdf)
 }
 
+/// An upload to `/scribe/boxes` while it waits for its turn.
+fn on_disk(pdf: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::io::Write as _;
+    let mut file = tempfile::Builder::new()
+        .prefix("hs-scribe-boxes-")
+        .suffix(".pdf")
+        .tempfile()?;
+    file.write_all(pdf)?;
+    Ok(file)
+}
+
 /// The response for a word-box build that failed. A failure with a code is
 /// a verdict on the document (422, never worth retrying); any other is the
 /// state of this host (500).
@@ -769,8 +780,18 @@ fn boxes_failure(err: &anyhow::Error) -> Response {
 /// sidecar (`hs_common::word_boxes`). Needs no VLM, so it is not behind the
 /// conversion admission gate; builds run one at a time.
 async fn handle_scribe_boxes(State(state): State<Arc<ServerState>>, body: Body) -> Response {
-    // Taken before the upload is read, so waiting requests hold no PDF, and
-    // moved into the build, so a client that hangs up does not free the
+    // Taken in before its turn comes: a sender gives up a connection on
+    // which nothing is read for 30 s, and a build can take longer. It waits
+    // on disk, so waiting requests hold no PDF in memory.
+    let upload = match receive_pdf_bytes(body, UPLOAD_IDLE_TIMEOUT, MAX_PDF_BYTES).await {
+        Ok(pdf) => match tokio::task::spawn_blocking(move || on_disk(&pdf)).await {
+            Ok(Ok(upload)) => upload,
+            Ok(Err(e)) => return upload_refusal(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            Err(e) => return upload_refusal(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+        Err(refusal) => return refusal,
+    };
+    // Moved into the build, so a client that hangs up does not free the
     // slot while its build still runs.
     let Ok(permit) = Arc::clone(&state.box_builds).acquire_owned().await else {
         return upload_refusal(
@@ -778,15 +799,12 @@ async fn handle_scribe_boxes(State(state): State<Arc<ServerState>>, body: Body) 
             "the server is shutting down",
         );
     };
-    let pdf = match receive_pdf_bytes(body, UPLOAD_IDLE_TIMEOUT, MAX_PDF_BYTES).await {
-        Ok(pdf) => pdf,
-        Err(refusal) => return refusal,
-    };
 
     let word_ocr = Arc::clone(&state.word_ocr);
     let max_render_pixels = state.config.max_render_pixels;
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let pdf = std::fs::read(upload.path())?;
         let boxes = crate::word_boxes::build_word_boxes(&pdf, max_render_pixels, |page| {
             word_ocr.get()?.read(page)
         })?;
@@ -1688,6 +1706,10 @@ mod tests {
         /// A server whose word OCR looks for its models in `models`, so a
         /// test does not depend on what this host has installed.
         async fn boxes_server(models: &std::path::Path) -> String {
+            boxes_server_and_state(models).await.0
+        }
+
+        async fn boxes_server_and_state(models: &std::path::Path) -> (String, Arc<ServerState>) {
             let model = |name: &str| models.join(name).to_string_lossy().into_owned();
             let config = AppConfig {
                 converter: ConverterMode::Olmocr,
@@ -1701,8 +1723,9 @@ mod tests {
             let state = Arc::new(ServerState::new(config).unwrap());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, app(state, token())).await });
-            base
+            let served = Arc::clone(&state);
+            tokio::spawn(async move { axum::serve(listener, app(served, token())).await });
+            (base, state)
         }
 
         async fn post_boxes(base: &str, pdf: Vec<u8>) -> reqwest::Response {
@@ -1712,6 +1735,43 @@ mod tests {
                 .send()
                 .await
                 .unwrap()
+        }
+
+        #[tokio::test]
+        async fn an_upload_is_taken_in_while_another_documents_words_are_built() {
+            use futures::StreamExt as _;
+            const CHUNKS: usize = 64;
+            let models = tempfile::tempdir().unwrap();
+            let (base, state) = boxes_server_and_state(models.path()).await;
+            let turn = state.box_builds.acquire().await.unwrap();
+
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&sent);
+            let pdf = futures::stream::iter(0..CHUNKS).map(move |nth| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let mut chunk = vec![b' '; 256 * 1024];
+                if nth == 0 {
+                    chunk[..8].copy_from_slice(b"%PDF-1.4");
+                }
+                Ok::<_, std::io::Error>(chunk)
+            });
+            let asked = tokio::spawn(
+                authed_client()
+                    .post(format!("{base}/scribe/boxes"))
+                    .body(reqwest::Body::wrap_stream(pdf))
+                    .send(),
+            );
+            for _ in 0..100 {
+                if sent.load(Ordering::Relaxed) == CHUNKS {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(sent.load(Ordering::Relaxed), CHUNKS);
+            assert!(!asked.is_finished(), "it waits for its turn");
+
+            drop(turn);
+            assert!(asked.await.unwrap().is_ok());
         }
 
         #[tokio::test]
