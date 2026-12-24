@@ -461,6 +461,16 @@ pub mod specs {
         durable_name: "scribe-workers",
     };
 
+    /// The same announcement for a paper somebody waits for. The scribe
+    /// watcher takes these before any of [`PAPERS_INGESTED`]: first come,
+    /// first served left a paper asked for in a conversation behind whatever
+    /// had been sent for in bulk, 83 minutes at the median (2026-12-23).
+    pub const PAPERS_ASKED: ConsumerSpec = ConsumerSpec {
+        stream: "PAPERS",
+        subject: "papers.asked",
+        durable_name: "scribe-asked",
+    };
+
     pub const SCRIBE_COMPLETED: ConsumerSpec = ConsumerSpec {
         stream: "SCRIBE",
         subject: "scribe.completed",

@@ -7,7 +7,7 @@
 //! answer is reported where its answer would be; the others still answer.
 
 use hs_common::catalog::{CatalogEntry, EmbeddingSkip};
-use hs_common::event_bus::specs::{PAPERS_INGESTED, SCRIBE_BOXES, SCRIBE_COMPLETED};
+use hs_common::event_bus::specs::{PAPERS_ASKED, PAPERS_INGESTED, SCRIBE_BOXES, SCRIBE_COMPLETED};
 use hs_common::event_bus::ConsumerSpec;
 use hs_common::storage::Storage;
 use hs_common::stores::{DerivedText, StoreKind, StoreSpec};
@@ -23,7 +23,11 @@ const BOXED_SOURCE_EXTENSION: &str = "pdf";
 
 /// The queues the pipeline's stages take their work from, and what each
 /// stage does with it.
-const QUEUES: [(&ConsumerSpec, &str); 3] = [
+const QUEUES: [(&ConsumerSpec, &str); 4] = [
+    (
+        &PAPERS_ASKED,
+        "papers a person waits for, converted before all others",
+    ),
     (&PAPERS_INGESTED, "sources waiting to be converted to text"),
     (
         &SCRIBE_COMPLETED,

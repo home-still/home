@@ -701,6 +701,53 @@ async fn an_already_stored_paper_is_skipped_without_a_request() {
     assert!(server.hits().is_empty());
 }
 
+/// The subjects things were announced on, in order.
+#[derive(Default)]
+struct Announced(Mutex<Vec<String>>);
+
+#[async_trait]
+impl EventBus for Announced {
+    async fn publish(&self, subject: &str, _payload: &[u8]) -> anyhow::Result<()> {
+        self.0.lock().push(subject.to_string());
+        Ok(())
+    }
+    async fn consume(
+        &self,
+        _spec: &hs_common::event_bus::ConsumerSpec,
+    ) -> anyhow::Result<hs_common::event_bus::EventStream> {
+        anyhow::bail!("nothing consumes here")
+    }
+}
+
+#[tokio::test]
+async fn a_paper_somebody_waits_for_is_announced_where_the_watcher_looks_first() {
+    let server = FakeServer::start(|_| pdf_route(5000)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let announced = Arc::new(Announced::default());
+    let downloader = PaperDownloader::for_tests(
+        Arc::new(LocalFsStorage::new(tmp.path())),
+        announced.clone(),
+        &config(1_000_000),
+        vec![],
+        &server.base,
+    );
+    let url = server.url("/x.pdf");
+
+    downloader
+        .download_by_url(&url, "10.1234_collected", None)
+        .await
+        .unwrap();
+    // The same paper, asked for while it stands in line unconverted.
+    let again = downloader
+        .for_whoever_waits()
+        .download_by_url(&url, "10.1234_collected", None)
+        .await
+        .unwrap();
+
+    assert!(again.skipped, "it is not downloaded twice");
+    assert_eq!(*announced.0.lock(), ["papers.ingested", "papers.asked"]);
+}
+
 #[tokio::test]
 async fn an_http_error_status_is_an_error_not_a_stored_body() {
     let server = FakeServer::start(|_| Route::Status(503)).await;

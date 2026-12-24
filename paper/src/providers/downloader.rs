@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use hs_common::event_bus::EventBus;
+use hs_common::event_bus::{specs, EventBus};
 use hs_common::storage::Storage;
 use reqwest::{header, Client};
 use serde::de::DeserializeOwned;
@@ -114,11 +114,14 @@ struct Fetched {
     sha256: String,
 }
 
+#[derive(Clone)]
 pub struct PaperDownloader {
     client: Client,
     policy: UrlPolicy,
     storage: Arc<dyn Storage>,
     events: Arc<dyn EventBus>,
+    /// The subject a stored paper is announced on.
+    announced_on: &'static str,
     contact_email: Option<String>,
     /// Storage prefix all downloads land under (e.g. `"papers"`). The key
     /// for a downloaded artifact is `{papers_prefix}/{sharded_key(stem, ext)}`.
@@ -188,12 +191,22 @@ impl PaperDownloader {
             policy,
             storage,
             events,
+            announced_on: specs::PAPERS_INGESTED.subject,
             contact_email: config.unpaywall_email.clone(),
             papers_prefix: config.papers_prefix.clone(),
             max_bytes: config.max_download_bytes,
             endpoints,
             resolvers,
         })
+    }
+
+    /// The same downloader for a paper somebody waits for: what it stores is
+    /// announced where the scribe watcher looks first.
+    pub fn for_whoever_waits(&self) -> Self {
+        Self {
+            announced_on: specs::PAPERS_ASKED.subject,
+            ..self.clone()
+        }
     }
 
     /// Test-only: loopback allowed, every fixed source pointed at the fake
@@ -257,7 +270,7 @@ impl PaperDownloader {
         }))
     }
 
-    /// Announce a stored artifact on `papers.ingested`. The object stays in
+    /// Announce a stored artifact for conversion. The object stays in
     /// storage on failure; the error names the key and the recovery path.
     async fn publish_ingested(
         &self,
@@ -271,18 +284,16 @@ impl PaperDownloader {
             "size_bytes": size_bytes,
             "source": "paper-download",
         });
+        let subject = self.announced_on;
         let bytes = serde_json::to_vec(&payload).map_err(|e| {
-            PaperError::Storage(format!("serialize papers.ingested payload for {key}: {e}"))
+            PaperError::Storage(format!("serialize {subject} payload for {key}: {e}"))
         })?;
-        self.events
-            .publish("papers.ingested", &bytes)
-            .await
-            .map_err(|e| {
-                PaperError::Storage(format!(
-                    "publish papers.ingested for {key} failed (stored, but not queued for conversion; \
-                     re-run the download or `hs pipeline catch-up` to requeue it): {e}"
-                ))
-            })
+        self.events.publish(subject, &bytes).await.map_err(|e| {
+            PaperError::Storage(format!(
+                "publish {subject} for {key} failed (stored, but not queued for conversion; \
+                 re-run the download or `hs pipeline catch-up` to requeue it): {e}"
+            ))
+        })
     }
 
     /// GET `url` and return the validated PDF body.
@@ -378,8 +389,7 @@ impl PaperDownloader {
         verify_put(self.storage.head(key).await, key, size_bytes)?;
 
         // Announce the new artifact so scribe (or any other subscriber) can
-        // pick it up. On NoOpBus this is a cheap no-op; with NATS it reaches
-        // every subscriber on `papers.ingested`.
+        // pick it up. On NoOpBus this is a cheap no-op.
         self.publish_ingested(key, Some(&sha256), size_bytes)
             .await?;
 

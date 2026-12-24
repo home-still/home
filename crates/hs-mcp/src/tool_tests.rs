@@ -1438,7 +1438,7 @@ mod status {
         // The test's bus cannot report depths: each queue says so instead
         // of reporting an empty queue.
         let queues = out["queues"].as_array().unwrap();
-        assert_eq!(queues.len(), 3);
+        assert_eq!(queues.len(), 4);
         assert!(
             queues.iter().all(|q| q["depth"]["error"].is_string()),
             "{out}"
@@ -1663,6 +1663,7 @@ mod broker_outage {
                 "acquire",
                 mcp.acquire_paper(AcquireParams {
                     doi: "10.1234/abc".into(),
+                    somebody_waits: false,
                 })
                 .await,
             ),

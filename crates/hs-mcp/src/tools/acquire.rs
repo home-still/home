@@ -16,6 +16,11 @@ use crate::{to_json, HomeStillMcp};
 pub struct AcquireParams {
     #[schemars(description = "The paper's DOI, e.g. `10.1038/s41586-021-03819-2`.")]
     pub doi: String,
+    #[schemars(
+        description = "`true` when a person is waiting for this very paper: it is converted before all others. Leave it out for papers you collect, however soon you want them: they all stand in one line."
+    )]
+    #[serde(default)]
+    pub somebody_waits: bool,
 }
 
 /// Whether `acquire` stored the paper in this call.
@@ -56,11 +61,13 @@ impl HomeStillMcp {
         let stem = paper::stem::doi_stem(&doi).map_err(|e| format!("invalid DOI: {e}"))?;
         self.require_event_bus("acquire").await?;
 
-        let result = self
-            .downloader
-            .download_by_doi(&doi)
-            .await
-            .map_err(|e| format!("the download of {doi} failed: {e}"))?;
+        let downloaded = if p.somebody_waits {
+            let first_in_line = self.downloader.for_whoever_waits();
+            first_in_line.download_by_doi(&doi).await
+        } else {
+            self.downloader.download_by_doi(&doi).await
+        };
+        let result = downloaded.map_err(|e| format!("the download of {doi} failed: {e}"))?;
 
         // A paper that was already stored is only "present" when its catalog
         // entry exists too: a retry after a failed catalog write must repair

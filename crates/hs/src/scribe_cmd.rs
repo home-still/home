@@ -87,10 +87,11 @@ pub enum ScribeCmd {
         #[arg(long)]
         server: Option<String>,
     },
-    /// Subscribe to `papers.ingested` and `scribe.boxes` on the configured
-    /// event bus. Each ingested document is converted via the scribe
-    /// server and its markdown uploaded back to storage; each `scribe.boxes`
-    /// request has the PDF's word-box sidecar built and stored.
+    /// Subscribe to `papers.asked`, `papers.ingested` and `scribe.boxes` on
+    /// the configured event bus. Each ingested document is converted via the
+    /// scribe server and its markdown uploaded back to storage, a paper
+    /// somebody waits for (`papers.asked`) before all others; each
+    /// `scribe.boxes` request has the PDF's word-box sidecar built and stored.
     WatchEvents {
         /// Server URL override
         #[arg(long)]
@@ -538,7 +539,7 @@ pub(crate) async fn cmd_watch_events(
     // and the watcher exits, so the supervisor restarts both.
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let conversions = run_subscriber(
-        &specs::PAPERS_INGESTED,
+        &[&specs::PAPERS_ASKED, &specs::PAPERS_INGESTED],
         bus.clone(),
         concurrency,
         drain_timeout,
@@ -778,7 +779,7 @@ pub(crate) async fn cmd_watch_events(
 
     let storage_for_boxes = storage.clone();
     let boxes = run_subscriber(
-        &specs::SCRIBE_BOXES,
+        &[&specs::SCRIBE_BOXES],
         bus.clone(),
         box_concurrency,
         drain_timeout,

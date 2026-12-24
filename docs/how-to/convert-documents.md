@@ -86,7 +86,9 @@ the scribe tiers in `scribe.servers`, and stores the markdown and catalog
 entry in the store the document's key belongs to. For a PDF it then has a
 scribe server build the word boxes, which record where each word sits on its
 page, and stores those too. A Markdown or plain-text source needs no
-server: the watcher stores its text as the markdown.
+server: the watcher stores its text as the markdown. Sources are taken in the
+order they came, but a paper somebody waits for (`acquire` with
+`somebody_waits`) goes before all others.
 
 1. Install it as a user service:
 

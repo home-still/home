@@ -167,7 +167,7 @@ Give exactly one of `query` and `doi`.
 | `source: "openalex"`, `doi` | `{source, work}`: the work with its `authors` and `topics`. |
 | `source: "openalex"`, `query`, `kind: "authors"` | `{source, topic, authors}`: the most cited authors of the topic `query` names, by its id (`T10001`) or its exact name. |
 
-The call fails when both or neither of `query` and `doi` are given, when `limit` or `wait_secs` is out of range, when `wait_secs` is given to anything but a search of the `providers`, when `kind: "authors"` is asked of `providers` or with a `doi`, when a year filter is given to anything but a search for works, when the DOI is not in the source, and when the local corpus is not built.
+The call fails when both or neither of `query` and `doi` are given, when `limit` or `wait_secs` is out of range, when `wait_secs` or `somebody_waits` is given to anything but a search of the `providers`, when `kind: "authors"` is asked of `providers` or with a `doi`, when a year filter is given to anything but a search for works, when the DOI is not in the source, and when the local corpus is not built.
 
 Changes state: no.
 
@@ -181,6 +181,7 @@ Changes state: no.
 | `year_to` | integer | none | Only works published in this year or earlier. |
 | `limit` | integer | `10` | How many results a search returns, 1 to 200. |
 | `wait_secs` | integer | `30` | How many seconds a search of the `providers` may take, 1 to 30. A search waits for the slowest provider: with a shorter wait, what has come in by then is the answer. Being cut off this way does not count against a provider's circuit breaker. |
+| `somebody_waits` | boolean | `false` | A person is waiting for this answer. OpenAlex gives away so many searches a day, and the last of them (`paper.providers.openalex.kept_for_people_percent`, a fifth) are kept for these; a search nobody waits for then does without OpenAlex and names it in `provider_failures`. For a search of the `providers` only. |
 
 ### `graph`
 
@@ -214,6 +215,7 @@ Changes state: yes.
 | Parameter | Type | Required or default | Meaning |
 |---|---|---|---|
 | `doi` | string | required | The paper's DOI, for example `10.1038/s41586-021-03819-2`. |
+| `somebody_waits` | boolean | `false` | A person is waiting for this very paper: it is converted before all others that stand in line. Also for one the store holds and has not converted yet. |
 
 ### `capture`
 
@@ -278,7 +280,7 @@ Without `doc_id` the result is JSON:
 
 | Field | Meaning |
 |---|---|
-| `queues` | One row per queue: sources waiting to be converted, converted documents waiting to be indexed, and PDFs waiting for their word boxes. Each has `queue`, `holds` and `depth` (`waiting` and `in_progress`). |
+| `queues` | One row per queue: papers a person waits for, the other sources waiting to be converted, converted documents waiting to be indexed, and PDFs waiting for their word boxes. Each has `queue`, `holds` and `depth` (`waiting` and `in_progress`). |
 | `index` | What the index holds for `store`: `store`, `documents`, `documents_is_a_floor`, `records` and `embed_model`. |
 | `converters` | One row per conversion server: `server`, `ready`, `slots_total`, `slots_available`, `converting` and `backend_status`. |
 

@@ -459,14 +459,15 @@ impl HomeStillMcp {
             }
         };
         // Bounded: an unreachable broker must not stall the whole snapshot.
-        let depth = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.events
-                .queue_depth(&hs_common::event_bus::specs::PAPERS_INGESTED),
-        )
-        .await
+        let outstanding = async {
+            use hs_common::event_bus::specs::{PAPERS_ASKED, PAPERS_INGESTED};
+            let asked = self.events.queue_depth(&PAPERS_ASKED).await?;
+            let others = self.events.queue_depth(&PAPERS_INGESTED).await?;
+            anyhow::Ok(asked.outstanding().saturating_add(others.outstanding()))
+        };
+        let depth = match tokio::time::timeout(std::time::Duration::from_secs(5), outstanding).await
         {
-            Ok(Ok(depth)) => Ok(depth.outstanding()),
+            Ok(Ok(depth)) => Ok(depth),
             Ok(Err(e)) => Err(format!("{e:#}")),
             Err(_) => Err("timed out asking the broker for queue depth".to_string()),
         };

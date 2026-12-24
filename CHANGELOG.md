@@ -2,6 +2,26 @@
 
 Changes that need action when upgrading. Binaries and full notes: GitHub Releases.
 
+## Unreleased
+
+- **Plain words are words.** A search of the online providers (`discover`,
+  `hs paper search`) asks arXiv, Europe PMC and CORE for the papers that hold
+  every word of a plain query, where it asked for the whole of it as one
+  phrase and found nothing for most topics. Put the words in double quotes to
+  ask for the phrase. A date filter behind an `OR` binds the whole query at
+  Europe PMC now, not just its last word.
+- **OpenAlex's day.** New key `paper.providers.openalex.kept_for_people_percent`
+  (default 20): the share of OpenAlex's daily allowance left for searches a
+  person waits for. A program that asks for somebody passes `somebody_waits`
+  to `discover`; `hs paper search` counts as one.
+- **A paper somebody waits for goes first.** `acquire` takes `somebody_waits`
+  and announces the paper on `papers.asked`, which the scribe watcher reads
+  before `papers.ingested`. **Action:** restart every scribe watcher before
+  the MCP server: a watcher of an older release does not read `papers.asked`,
+  and what is announced there waits for one that does. `hs status` and the
+  `status` tool say the queue's depth is unknown until a new watcher has
+  started once.
+
 ## v0.1.0
 
 The first release that is not a release candidate: the same code as
