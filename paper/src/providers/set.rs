@@ -168,6 +168,12 @@ impl ProviderSet {
         AggregateProvider::new(self.members.clone(), AGGREGATE_TIMEOUT)
     }
 
+    /// The shared members for a caller who waits no longer than `wait`
+    /// ([`AggregateProvider::waiting`]).
+    pub fn aggregate_waiting(&self, wait: Duration) -> AggregateProvider {
+        AggregateProvider::waiting(self.members.clone(), wait)
+    }
+
     /// Providers consulted, in order, to find a PDF URL for a DOI:
     /// Semantic Scholar, Europe PMC, CORE (only with an API key), OpenAlex,
     /// CrossRef. Pass to `PaperDownloader::with_event_bus`.

@@ -14,6 +14,9 @@ pub type OnProviderDone = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct AggregateProvider {
     providers: Vec<Arc<dyn PaperProvider>>,
     timeout: Duration,
+    /// The timeout is how long the caller will wait, shorter than a provider
+    /// is given: one still answering then has not failed.
+    callers_wait: bool,
     on_provider_done: Option<OnProviderDone>,
 }
 
@@ -25,7 +28,19 @@ impl AggregateProvider {
         Self {
             providers,
             timeout,
+            callers_wait: false,
             on_provider_done: None,
+        }
+    }
+
+    /// An aggregate for a caller who waits no longer than `wait`: whoever has
+    /// answered by then is in the result, and the others are named among its
+    /// failures. Being slower than one caller's patience says nothing about a
+    /// provider's health, so its circuit breaker is not told.
+    pub fn waiting(providers: Vec<Arc<dyn PaperProvider>>, wait: Duration) -> Self {
+        Self {
+            callers_wait: true,
+            ..Self::new(providers, wait)
         }
     }
 
@@ -109,10 +124,11 @@ impl PaperProvider for AggregateProvider {
             .into_iter()
             .map(|p| {
                 let timeout = self.timeout;
+                let callers_wait = self.callers_wait;
                 async move {
                     let result =
                         tokio::time::timeout(timeout, p.search_by_query(member_query)).await;
-                    if result.is_err() {
+                    if result.is_err() && !callers_wait {
                         p.note_timeout();
                     }
                     (p.name(), timeout, result)
@@ -450,6 +466,71 @@ mod tests {
         assert!(failed[0].1.contains("timed out"), "{failed:?}");
         assert_eq!(failed[1].0, "semantic_scholar");
         assert!(failed[1].1.contains("Rate limited"), "{failed:?}");
+    }
+
+    /// A provider that takes `delay`, answers nothing, and counts how often it
+    /// is told that it overran a deadline.
+    struct Slow {
+        delay: Duration,
+        overran: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PaperProvider for Slow {
+        fn name(&self) -> &'static str {
+            "crossref"
+        }
+        fn supported_search_types(&self) -> Vec<SearchType> {
+            vec![]
+        }
+        async fn search_by_query(&self, _q: &SearchQuery) -> Result<SearchResult, PaperError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(SearchResult {
+                papers: vec![],
+                total_results: 0,
+                next_offset: None,
+                provider: "crossref".to_string(),
+                provider_failures: vec![],
+            })
+        }
+        fn note_timeout(&self) {
+            self.overran
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_does_not_wait_gets_what_has_come_and_blames_nobody() {
+        let slow = Arc::new(Slow {
+            delay: Duration::from_secs(30),
+            overran: Default::default(),
+        });
+        let members = || {
+            vec![
+                ok("openalex", vec![]),
+                slow.clone() as Arc<dyn PaperProvider>,
+            ]
+        };
+        let wait = Duration::from_millis(50);
+
+        let result = AggregateProvider::waiting(members(), wait)
+            .search_by_query(&query())
+            .await
+            .unwrap();
+        let failed: Vec<&str> = result
+            .provider_failures
+            .iter()
+            .map(|f| f.provider.as_str())
+            .collect();
+        assert_eq!(failed, ["crossref"]);
+        assert_eq!(slow.overran.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // The same deadline as the providers' own does count against it.
+        AggregateProvider::new(members(), wait)
+            .search_by_query(&query())
+            .await
+            .unwrap();
+        assert_eq!(slow.overran.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

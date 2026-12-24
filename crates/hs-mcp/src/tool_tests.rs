@@ -1559,6 +1559,7 @@ mod corpus {
                 year_from: None,
                 year_to: None,
                 limit: None,
+                wait_secs: None,
             })
             .await
             .unwrap(),
