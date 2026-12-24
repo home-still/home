@@ -29,6 +29,18 @@ pub enum PaperError {
         retry_after: Option<std::time::Duration>,
     },
 
+    /// The provider gives away so much a day and no more, and has said that
+    /// nothing is left, or so little that it is kept for whoever waits for an
+    /// answer. Its health is not in question and the next call brings the
+    /// same, so this is neither retried nor counted against the circuit
+    /// breaker: what the provider gives without charge goes on.
+    #[error("{}", format_spent_allowance(.provider, *.kept, *.renewed_in))]
+    AllowanceSpent {
+        provider: String,
+        kept: bool,
+        renewed_in: std::time::Duration,
+    },
+
     #[error("Circuit breaker open for {0}. Provider has failed repeatedly; try again later")]
     CircuitBreakerOpen(String),
 
@@ -144,6 +156,20 @@ fn format_outcomes(sources: &[SourceOutcome]) -> String {
     out
 }
 
+fn format_spent_allowance(provider: &str, kept: bool, renewed_in: std::time::Duration) -> String {
+    let why = if kept {
+        "what is left of its allowance for today is kept for searches a person waits for \
+         (`somebody_waits`)"
+    } else {
+        "its allowance for today is used up"
+    };
+    format!(
+        "{provider} brings nothing: {why}. It is renewed in {} min, and asking again before that \
+         changes nothing. The other providers answer as ever.",
+        renewed_in.as_secs().div_ceil(60)
+    )
+}
+
 fn format_provider_failures(succeeded: usize, failures: &[ProviderFailure]) -> String {
     let mut out = if succeeded == 0 {
         format!("All {} providers failed:", failures.len())
@@ -174,6 +200,7 @@ impl PaperError {
             Self::NotFound(_) => ErrorCategory::Permanent,
             Self::ParseError(_) => ErrorCategory::Permanent,
             Self::ProviderRejected(_) => ErrorCategory::Permanent,
+            Self::AllowanceSpent { .. } => ErrorCategory::Permanent,
             Self::NoDownloadUrl(_) => ErrorCategory::Permanent,
             Self::UnsafeUrl { .. } => ErrorCategory::Permanent,
             Self::TooLarge { .. } => ErrorCategory::Permanent,
@@ -253,6 +280,31 @@ mod tests {
         assert!(s.contains("Wait"), "got: {s}");
         assert!(s.contains("retry"), "got: {s}");
         assert!(s.contains("different provider"), "got: {s}");
+    }
+
+    #[test]
+    fn a_spent_allowance_says_when_it_is_renewed_and_not_to_ask_again() {
+        let spent = |kept| {
+            PaperError::AllowanceSpent {
+                provider: "openalex".into(),
+                kept,
+                renewed_in: std::time::Duration::from_secs(2086),
+            }
+            .to_string()
+        };
+        assert!(
+            spent(false).contains("used up") && spent(false).contains("in 35 min"),
+            "got: {}",
+            spent(false)
+        );
+        assert!(
+            spent(true).contains("somebody_waits") && !spent(true).contains("used up"),
+            "got: {}",
+            spent(true)
+        );
+        for kept in [false, true] {
+            assert!(!spent(kept).contains("retry this exact call"));
+        }
     }
 
     #[test]

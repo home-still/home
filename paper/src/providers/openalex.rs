@@ -1,9 +1,13 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use reqwest::Client;
+use parking_lot::Mutex;
+use reqwest::header::HeaderMap;
+use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::config::OpenAlexConfig;
 use crate::error::PaperError;
@@ -16,6 +20,57 @@ const WORK_FIELDS: &str = "id,doi,display_name,publication_date,abstract_inverte
 
 /// Largest `per_page` OpenAlex's works endpoint accepts.
 const OPENALEX_PAGE_MAX: usize = 200;
+
+/// What a search takes of a day's allowance, in OpenAlex's credits. Looking
+/// one work up by its DOI takes none (api.openalex.org/rate-limit, read
+/// 2026-12-24: 10,000 credits a day with a free key, a thousand searches).
+const SEARCH_CREDITS: u64 = 10;
+
+/// What OpenAlex gives away in a day, as its last answer left it.
+#[derive(Debug, Clone, Copy)]
+struct Allowance {
+    credits_a_day: u64,
+    credits_left: u64,
+    /// Credit was bought beside it, and pays when the day's is used up.
+    bought: bool,
+    renewed_at: Instant,
+}
+
+impl Allowance {
+    /// Read from the headers every answer carries, a refusal too. `None` when
+    /// they do not tell all of it.
+    fn of(headers: &HeaderMap) -> Option<Self> {
+        let number = |name: &str| -> Option<f64> {
+            let value: f64 = headers.get(name)?.to_str().ok()?.trim().parse().ok()?;
+            (value.is_finite() && value >= 0.0).then_some(value)
+        };
+        let bought = [
+            "x-ratelimit-prepaid-remaining-usd",
+            "x-ratelimit-onetime-remaining",
+        ]
+        .into_iter()
+        .any(|name| number(name).is_some_and(|left| left > 0.0));
+        let renewed_in = Duration::try_from_secs_f64(number("x-ratelimit-reset")?).ok()?;
+        Some(Self {
+            credits_a_day: number("x-ratelimit-limit")? as u64,
+            credits_left: number("x-ratelimit-remaining")? as u64,
+            bought,
+            renewed_at: Instant::now().checked_add(renewed_in)?,
+        })
+    }
+
+    /// Whether there is nothing left to pay a search with.
+    fn is_used_up(&self) -> bool {
+        self.credits_left < SEARCH_CREDITS && !self.bought
+    }
+
+    /// Whether no more is left of the day's than the `percent` of it that is
+    /// kept for people who wait.
+    fn is_down_to(&self, percent: u8) -> bool {
+        self.credits_left.saturating_mul(100)
+            <= self.credits_a_day.saturating_mul(u64::from(percent))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct OpenAlexResponse {
@@ -83,6 +138,8 @@ pub struct OpenAlexProvider {
     client: Client,
     base_url: String,
     api_key: Option<String>,
+    kept_for_people_percent: u8,
+    allowance: Mutex<Option<Allowance>>,
 }
 
 impl OpenAlexProvider {
@@ -96,7 +153,43 @@ impl OpenAlexProvider {
             client,
             base_url: config.base_url.clone(),
             api_key: config.api_key.clone(),
+            kept_for_people_percent: config.kept_for_people_percent,
+            allowance: Mutex::new(None),
         })
+    }
+
+    /// The allowance as the last answer left it, until it is renewed: what
+    /// is left then nobody has said yet.
+    fn allowance(&self) -> Option<Allowance> {
+        (*self.allowance.lock()).filter(|known| known.renewed_at > Instant::now())
+    }
+
+    fn spent(known: Allowance, kept: bool) -> PaperError {
+        PaperError::AllowanceSpent {
+            provider: String::from("openalex"),
+            kept,
+            renewed_in: known.renewed_at.saturating_duration_since(Instant::now()),
+        }
+    }
+
+    /// Why a search nobody waits for is not made now, if it is not.
+    fn kept_for_people(&self) -> Option<PaperError> {
+        self.allowance()
+            .filter(|known| known.is_down_to(self.kept_for_people_percent))
+            .map(|known| Self::spent(known, !known.is_used_up()))
+    }
+
+    /// Take note of the allowance an answer tells of, and refuse what is no
+    /// answer. A 429 of a search the allowance no longer pays for is not one
+    /// for asking too fast: only the next day helps.
+    fn checked(&self, response: &reqwest::Response) -> Result<(), PaperError> {
+        if let Some(told) = Allowance::of(response.headers()) {
+            *self.allowance.lock() = Some(told);
+            if response.status() == StatusCode::TOO_MANY_REQUESTS && told.is_used_up() {
+                return Err(Self::spent(told, false));
+            }
+        }
+        check_response(response, "openalex")
     }
 
     fn work_to_paper(&self, work: Work) -> Paper {
@@ -294,9 +387,12 @@ impl PaperProvider for OpenAlexProvider {
 
     async fn search_by_query(&self, query: &SearchQuery) -> Result<SearchResult, PaperError> {
         let url = self.build_search_url(query)?;
+        if let Some(known) = self.allowance().filter(Allowance::is_used_up) {
+            return Err(Self::spent(known, false));
+        }
         let response = self.client.get(&url).send().await?;
 
-        check_response(&response, "openalex")?;
+        self.checked(&response)?;
 
         let body: OpenAlexResponse =
             crate::providers::response::parse_json_or_log(response, "openalex").await?;
@@ -350,10 +446,10 @@ impl PaperProvider for OpenAlexProvider {
 
         let response = self.client.get(url).send().await?;
 
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        check_response(&response, "openalex")?;
+        self.checked(&response)?;
 
         let work: Work = response
             .json()
@@ -361,6 +457,60 @@ impl PaperProvider for OpenAlexProvider {
             .map_err(|e| PaperError::ParseError(format!("Failed to parse OpenAlex work: {}", e)))?;
 
         Ok(Some(self.work_to_paper(work)))
+    }
+}
+
+/// OpenAlex for searches nobody waits for. A day's allowance is shared by
+/// everybody who asks, and it was gone before eight in the morning
+/// (2026-12-24): the last of it is left to the searches a person waits for.
+/// Everything else goes to the same provider under the same guard.
+pub struct Unhurried {
+    guarded: Arc<dyn PaperProvider>,
+    openalex: Arc<OpenAlexProvider>,
+}
+
+impl Unhurried {
+    /// `guarded` is `openalex` behind its guard.
+    pub fn new(guarded: Arc<dyn PaperProvider>, openalex: Arc<OpenAlexProvider>) -> Self {
+        Self { guarded, openalex }
+    }
+}
+
+#[async_trait]
+impl PaperProvider for Unhurried {
+    fn name(&self) -> &'static str {
+        self.guarded.name()
+    }
+
+    fn priority(&self) -> u8 {
+        self.guarded.priority()
+    }
+
+    fn supported_search_types(&self) -> Vec<SearchType> {
+        self.guarded.supported_search_types()
+    }
+
+    fn supports_offset(&self) -> bool {
+        self.guarded.supports_offset()
+    }
+
+    async fn search_by_query(&self, query: &SearchQuery) -> Result<SearchResult, PaperError> {
+        match self.openalex.kept_for_people() {
+            Some(kept) => Err(kept),
+            None => self.guarded.search_by_query(query).await,
+        }
+    }
+
+    async fn get_by_doi(&self, doi: &str) -> Result<Option<Paper>, PaperError> {
+        self.guarded.get_by_doi(doi).await
+    }
+
+    fn note_timeout(&self) {
+        self.guarded.note_timeout();
+    }
+
+    async fn health_check(&self) -> Result<(), PaperError> {
+        self.guarded.health_check().await
     }
 }
 

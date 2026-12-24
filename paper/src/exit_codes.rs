@@ -11,6 +11,7 @@ pub fn from_error(err: &anyhow::Error) -> ExitCode {
                 NotFound(_) | ParseError(_) | ProviderRejected(_) => GENERAL_ERROR,
                 Http(_)
                 | RateLimited { .. }
+                | AllowanceSpent { .. }
                 | ProviderUnavailable(_)
                 | CircuitBreakerOpen(_)
                 | ProvidersFailed { .. } => NETWORK_ERROR,
