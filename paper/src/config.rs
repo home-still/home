@@ -247,6 +247,10 @@ pub struct OpenAlexConfig {
     pub api_key: Option<String>,
     pub timeout_secs: u64,
     pub rate_limit_interval_ms: u64,
+    /// The share of a day's allowance, in percent (0 to 100), that is left
+    /// for searches a person waits for: once no more than this is left, a
+    /// search nobody waits for does without OpenAlex.
+    pub kept_for_people_percent: u8,
 }
 
 impl Default for OpenAlexConfig {
@@ -256,6 +260,7 @@ impl Default for OpenAlexConfig {
             api_key: None,
             timeout_secs: 30,
             rate_limit_interval_ms: 100,
+            kept_for_people_percent: 20,
         }
     }
 }
@@ -375,6 +380,11 @@ impl ProvidersConfig {
             p.openalex.rate_limit_interval_ms,
             p.openalex.api_key.is_some(),
         )?;
+        if p.openalex.kept_for_people_percent > 100 {
+            return Err(invalid(
+                "providers.openalex.kept_for_people_percent must be 0 to 100",
+            ));
+        }
         check_provider(
             "semantic_scholar",
             &p.semantic_scholar.base_url,
@@ -617,6 +627,9 @@ mod tests {
         let mut c = Config::default();
         c.providers.openalex.base_url = "ftp://api.openalex.org".into();
         cases.push(("non-http base_url", c));
+        let mut c = Config::default();
+        c.providers.openalex.kept_for_people_percent = 101;
+        cases.push(("more than all of the allowance kept", c));
         let mut c = Config::default();
         c.download.unpaywall_email = Some("not an email".into());
         cases.push(("bad email", c));

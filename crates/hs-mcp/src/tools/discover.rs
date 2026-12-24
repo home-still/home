@@ -7,7 +7,6 @@
 //! searches (`query`) or looks one work up (`doi`); a combination that the
 //! source cannot answer is refused, never answered with part of it dropped.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use duckdb::types::Value as Sql;
@@ -80,6 +79,11 @@ pub struct DiscoverParams {
         description = "How many seconds a search of the online providers may take: 1 to 30, 30 by default. What has come in by then is the answer; a provider still answering is named in `provider_failures`. `source: \"providers\"` with a `query` only."
     )]
     pub wait_secs: Option<u64>,
+    #[schemars(
+        description = "`true` when a person is waiting for this answer, in a conversation or at a screen. OpenAlex gives away so many searches a day to everybody together, and the last fifth of them is kept for these. `source: \"providers\"` with a `query` only."
+    )]
+    #[serde(default)]
+    pub somebody_waits: bool,
 }
 
 /// One answerable request. Every combination of arguments is one of these
@@ -92,6 +96,7 @@ enum Request {
         year_to: Option<u16>,
         limit: u32,
         wait: Option<Duration>,
+        somebody_waits: bool,
     },
     ProviderWork {
         doi: String,
@@ -162,6 +167,13 @@ fn plan(p: DiscoverParams) -> Result<Request, String> {
                 .to_string(),
         );
     }
+    if p.somebody_waits && (doi.is_some() || p.source != DiscoverSource::Providers) {
+        return Err(
+            "`somebody_waits` is about what a search of the online providers takes of a day's \
+             allowance: give it with `query` and `source: \"providers\"`, or leave it out"
+                .to_string(),
+        );
+    }
     match (query, doi) {
         (Some(_), Some(_)) => Err(
             "give `query` or `doi`, not both: a query searches for many works, a DOI names one"
@@ -210,6 +222,7 @@ fn plan(p: DiscoverParams) -> Result<Request, String> {
                     year_to: p.year_to,
                     limit,
                     wait,
+                    somebody_waits: p.somebody_waits,
                 }),
                 (DiscoverKind::Works, DiscoverSource::Openalex) => Ok(Request::CorpusSearch {
                     query,
@@ -332,6 +345,7 @@ impl HomeStillMcp {
                 year_to,
                 limit,
                 wait,
+                somebody_waits,
             } => {
                 let search = paper::models::SearchQuery {
                     query,
@@ -346,11 +360,9 @@ impl HomeStillMcp {
                 // failed (empty when every provider answered). A search
                 // where every provider failed is an error, so a partial
                 // result is never mistaken for a complete one.
-                let asked: Arc<dyn PaperProvider> = match wait {
-                    Some(wait) => Arc::new(self.providers.aggregate_waiting(wait)),
-                    None => self.providers.provider(&paper::cli::ProviderArg::All),
-                };
-                let result = asked
+                let result = self
+                    .providers
+                    .aggregate_for(somebody_waits, wait)
                     .search_by_query(&search)
                     .await
                     .map_err(|e| format!("the provider search failed: {e}"))?;
@@ -497,6 +509,7 @@ mod tests {
             year_to: None,
             limit: None,
             wait_secs: None,
+            somebody_waits: false,
         }
     }
 
@@ -516,8 +529,34 @@ mod tests {
                 year_to: None,
                 limit: DISCOVER_DEFAULT_LIMIT,
                 wait: None,
+                somebody_waits: false,
             }
         );
+    }
+
+    #[test]
+    fn that_somebody_waits_is_said_of_a_search_of_the_providers_alone() {
+        let waited_for = |source, query: Option<&str>, doi: Option<&str>| {
+            plan(DiscoverParams {
+                query: query.map(Into::into),
+                doi: doi.map(Into::into),
+                somebody_waits: true,
+                ..params(source)
+            })
+        };
+        assert!(matches!(
+            waited_for(DiscoverSource::Providers, Some("bees"), None).unwrap(),
+            Request::ProviderSearch {
+                somebody_waits: true,
+                ..
+            }
+        ));
+        for refused in [
+            waited_for(DiscoverSource::Openalex, Some("bees"), None),
+            waited_for(DiscoverSource::Providers, None, Some("10.1234/abc")),
+        ] {
+            assert!(refused.unwrap_err().contains("`somebody_waits`"));
+        }
     }
 
     #[test]

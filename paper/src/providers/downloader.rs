@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use hs_common::event_bus::EventBus;
+use hs_common::event_bus::{specs, EventBus};
 use hs_common::storage::Storage;
 use reqwest::{header, Client};
 use serde::de::DeserializeOwned;
@@ -103,9 +103,32 @@ impl Endpoints {
             unpaywall: "https://api.unpaywall.org".to_string(),
             // The legacy `/pmc/utils/idconv/v1.0/` URL answers 301 to this one.
             ncbi_idconv: "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/".to_string(),
-            pmc: "https://pmc.ncbi.nlm.nih.gov".to_string(),
+            // Where NCBI lets programs fetch articles (pmc.ncbi.nlm.nih.gov/
+            // tools/pmcaws). An article's own page answers them with a page
+            // that only a browser gets past, and its OA service is gone.
+            pmc: "https://pmc-oa-opendata.s3.amazonaws.com".to_string(),
         }
     }
+}
+
+/// The versions of the article `pmcid` that the `listing` of its files (an S3
+/// `ListBucketResult`) has a PDF of, the newest first. A version is a folder:
+/// `PMC123.2/PMC123.2.pdf`.
+fn versions_with_a_pdf(pmcid: &str, listing: &str) -> Result<Vec<u32>, roxmltree::Error> {
+    let listing = roxmltree::Document::parse(listing)?;
+    let mut versions: Vec<u32> = listing
+        .descendants()
+        .filter(|node| node.tag_name().name() == "Key")
+        .filter_map(|node| node.text())
+        .filter_map(|key| {
+            let (folder, _) = key.split_once('/')?;
+            let version = folder.strip_prefix(pmcid)?.strip_prefix('.')?;
+            let version: u32 = version.parse().ok()?;
+            (key == format!("{pmcid}.{version}/{pmcid}.{version}.pdf")).then_some(version)
+        })
+        .collect();
+    versions.sort_unstable_by_key(|version| std::cmp::Reverse(*version));
+    Ok(versions)
 }
 
 /// A fetched, validated PDF body held in memory.
@@ -114,11 +137,14 @@ struct Fetched {
     sha256: String,
 }
 
+#[derive(Clone)]
 pub struct PaperDownloader {
     client: Client,
     policy: UrlPolicy,
     storage: Arc<dyn Storage>,
     events: Arc<dyn EventBus>,
+    /// The subject a stored paper is announced on.
+    announced_on: &'static str,
     contact_email: Option<String>,
     /// Storage prefix all downloads land under (e.g. `"papers"`). The key
     /// for a downloaded artifact is `{papers_prefix}/{sharded_key(stem, ext)}`.
@@ -188,12 +214,22 @@ impl PaperDownloader {
             policy,
             storage,
             events,
+            announced_on: specs::PAPERS_INGESTED.subject,
             contact_email: config.unpaywall_email.clone(),
             papers_prefix: config.papers_prefix.clone(),
             max_bytes: config.max_download_bytes,
             endpoints,
             resolvers,
         })
+    }
+
+    /// The same downloader for a paper somebody waits for: what it stores is
+    /// announced where the scribe watcher looks first.
+    pub fn for_whoever_waits(&self) -> Self {
+        Self {
+            announced_on: specs::PAPERS_ASKED.subject,
+            ..self.clone()
+        }
     }
 
     /// Test-only: loopback allowed, every fixed source pointed at the fake
@@ -257,7 +293,7 @@ impl PaperDownloader {
         }))
     }
 
-    /// Announce a stored artifact on `papers.ingested`. The object stays in
+    /// Announce a stored artifact for conversion. The object stays in
     /// storage on failure; the error names the key and the recovery path.
     async fn publish_ingested(
         &self,
@@ -271,18 +307,16 @@ impl PaperDownloader {
             "size_bytes": size_bytes,
             "source": "paper-download",
         });
+        let subject = self.announced_on;
         let bytes = serde_json::to_vec(&payload).map_err(|e| {
-            PaperError::Storage(format!("serialize papers.ingested payload for {key}: {e}"))
+            PaperError::Storage(format!("serialize {subject} payload for {key}: {e}"))
         })?;
-        self.events
-            .publish("papers.ingested", &bytes)
-            .await
-            .map_err(|e| {
-                PaperError::Storage(format!(
-                    "publish papers.ingested for {key} failed (stored, but not queued for conversion; \
-                     re-run the download or `hs pipeline catch-up` to requeue it): {e}"
-                ))
-            })
+        self.events.publish(subject, &bytes).await.map_err(|e| {
+            PaperError::Storage(format!(
+                "publish {subject} for {key} failed (stored, but not queued for conversion; \
+                 re-run the download or `hs pipeline catch-up` to requeue it): {e}"
+            ))
+        })
     }
 
     /// GET `url` and return the validated PDF body.
@@ -378,8 +412,7 @@ impl PaperDownloader {
         verify_put(self.storage.head(key).await, key, size_bytes)?;
 
         // Announce the new artifact so scribe (or any other subscriber) can
-        // pick it up. On NoOpBus this is a cheap no-op; with NATS it reaches
-        // every subscriber on `papers.ingested`.
+        // pick it up. On NoOpBus this is a cheap no-op.
         self.publish_ingested(key, Some(&sha256), size_bytes)
             .await?;
 
@@ -431,6 +464,13 @@ impl PaperDownloader {
         source: &str,
         url: Url,
     ) -> Result<T, SourceOutcome> {
+        let bytes = self.api_get(source, url).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| SourceOutcome::failed(source, format!("unparseable response: {e}")))
+    }
+
+    /// The body of a lookup API's answer, bounded.
+    async fn api_get(&self, source: &str, url: Url) -> Result<Vec<u8>, SourceOutcome> {
         let shown = url_guard::display_url(url.as_str());
         let response = self.client.get(url).send().await.map_err(|e| {
             SourceOutcome::failed(source, url_guard::classify(&shown, e).to_string())
@@ -442,11 +482,9 @@ impl PaperDownloader {
         if !status.is_success() {
             return Err(SourceOutcome::failed(source, format!("HTTP {status}")));
         }
-        let bytes = collect_body(response, &shown, MAX_API_RESPONSE_BYTES, 0, |_, _| Ok(()))
+        collect_body(response, &shown, MAX_API_RESPONSE_BYTES, 0, |_, _| Ok(()))
             .await
-            .map_err(|e| SourceOutcome::failed(source, e.to_string()))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| SourceOutcome::failed(source, format!("unparseable response: {e}")))
+            .map_err(|e| SourceOutcome::failed(source, e.to_string()))
     }
 
     /// Candidate PDF URLs from Unpaywall: the best location first, then every
@@ -492,9 +530,10 @@ impl PaperDownloader {
         Ok(urls)
     }
 
-    /// PDF URL on PubMed Central, via NCBI's DOI → PMCID converter. NCBI asks
-    /// (does not require) a contact `email`; it is sent when configured and
-    /// omitted otherwise — never invented.
+    /// PDF URLs at PubMed Central: NCBI's DOI → PMCID converter, then what
+    /// PMC's cloud service holds of that article. NCBI asks (does not
+    /// require) a contact `email`; it is sent when configured and omitted
+    /// otherwise — never invented.
     async fn pmc_urls(&self, doi: &str) -> Result<Vec<String>, SourceOutcome> {
         const SOURCE: &str = "pmc";
         let mut url = Url::parse(&self.endpoints.ncbi_idconv)
@@ -526,10 +565,33 @@ impl PaperDownloader {
                 format!("NCBI returned an unexpected PMCID {pmcid:?}"),
             ));
         }
-        let pdf = endpoint_url(&self.endpoints.pmc, ["articles", pmcid.as_str(), "pdf", ""])
-            .map_err(|e| SourceOutcome::failed(SOURCE, e.to_string()))?;
-        tracing::debug!(doi, pmcid = %pmcid, url = %pdf, "PMC direct PDF");
-        Ok(vec![pdf.to_string()])
+        let mut listing = Url::parse(&self.endpoints.pmc)
+            .map_err(|e| SourceOutcome::failed(SOURCE, format!("bad PMC endpoint: {e}")))?;
+        listing
+            .query_pairs_mut()
+            .append_pair("list-type", "2")
+            .append_pair("prefix", &format!("{pmcid}."));
+        let files = self.api_get(SOURCE, listing).await?;
+        let versions = versions_with_a_pdf(&pmcid, &String::from_utf8_lossy(&files))
+            .map_err(|e| SourceOutcome::failed(SOURCE, format!("unparseable listing: {e}")))?;
+        if versions.is_empty() {
+            return Err(SourceOutcome::no_copy(
+                SOURCE,
+                format!("{pmcid} is there, but PMC gives programs no PDF of it"),
+            ));
+        }
+        versions
+            .into_iter()
+            .map(|version| {
+                let (folder, file) = (
+                    format!("{pmcid}.{version}"),
+                    format!("{pmcid}.{version}.pdf"),
+                );
+                endpoint_url(&self.endpoints.pmc, [folder.as_str(), file.as_str()])
+                    .map(|url| url.to_string())
+                    .map_err(|e| SourceOutcome::failed(SOURCE, e.to_string()))
+            })
+            .collect()
     }
 }
 

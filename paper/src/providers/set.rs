@@ -35,7 +35,7 @@ use crate::providers::arxiv::ArxivProvider;
 use crate::providers::core::CoreProvider;
 use crate::providers::crossref::CrossRefProvider;
 use crate::providers::europe_pmc::EuropePmcProvider;
-use crate::providers::openalex::OpenAlexProvider;
+use crate::providers::openalex::{OpenAlexProvider, Unhurried};
 use crate::providers::resilient::ResilientProvider;
 use crate::providers::semantic_scholar::{
     CitationsOpts, CitationsResponse, ReferencesResponse, SemanticScholarProvider,
@@ -59,6 +59,9 @@ pub struct ProviderSet {
     core_has_key: bool,
     /// The providers an aggregate fans out to (CORE only with a key).
     members: Vec<Arc<dyn PaperProvider>>,
+    /// The same for a search nobody waits for: OpenAlex answers it as long
+    /// as more is left of its allowance than is kept for people.
+    members_unhurried: Vec<Arc<dyn PaperProvider>>,
     /// Semantic Scholar's citation-graph endpoints: the raw provider plus the
     /// *same* guard the search/DOI wrapper above uses.
     s2_graph: Arc<SemanticScholarProvider>,
@@ -77,31 +80,32 @@ impl ProviderSet {
 
         let arxiv = guarded(
             "arxiv",
-            ArxivProvider::new(&p.arxiv).context("arXiv")?,
+            Arc::new(ArxivProvider::new(&p.arxiv).context("arXiv")?),
             p.arxiv.rate_limit_interval_ms,
             r,
         )?;
+        let openalex_itself = Arc::new(OpenAlexProvider::new(&p.openalex).context("OpenAlex")?);
         let openalex = guarded(
             "openalex",
-            OpenAlexProvider::new(&p.openalex).context("OpenAlex")?,
+            openalex_itself.clone(),
             p.openalex.rate_limit_interval_ms,
             r,
         )?;
         let europe_pmc = guarded(
             "europe_pmc",
-            EuropePmcProvider::new(&p.europe_pmc).context("Europe PMC")?,
+            Arc::new(EuropePmcProvider::new(&p.europe_pmc).context("Europe PMC")?),
             p.europe_pmc.rate_limit_interval_ms,
             r,
         )?;
         let crossref = guarded(
             "crossref",
-            CrossRefProvider::new(&p.crossref).context("CrossRef")?,
+            Arc::new(CrossRefProvider::new(&p.crossref).context("CrossRef")?),
             p.crossref.rate_limit_interval_ms,
             r,
         )?;
         let core = guarded(
             "core",
-            CoreProvider::new(&p.core).context("CORE")?,
+            Arc::new(CoreProvider::new(&p.core).context("CORE")?),
             p.core.rate_limit_interval_ms,
             r,
         )?;
@@ -130,6 +134,18 @@ impl ProviderSet {
         } else {
             tracing::info!("CORE provider disabled: no paper.providers.core.api_key");
         }
+        let unhurried: Arc<dyn PaperProvider> =
+            Arc::new(Unhurried::new(openalex.clone(), openalex_itself));
+        let members_unhurried = members
+            .iter()
+            .map(|member| {
+                if Arc::ptr_eq(member, &openalex) {
+                    unhurried.clone()
+                } else {
+                    member.clone()
+                }
+            })
+            .collect();
         let aggregate = Arc::new(AggregateProvider::new(members.clone(), AGGREGATE_TIMEOUT));
 
         Ok(Self {
@@ -141,6 +157,7 @@ impl ProviderSet {
             core,
             core_has_key,
             members,
+            members_unhurried,
             s2_graph,
             s2_guard,
             aggregate,
@@ -168,10 +185,20 @@ impl ProviderSet {
         AggregateProvider::new(self.members.clone(), AGGREGATE_TIMEOUT)
     }
 
-    /// The shared members for a caller who waits no longer than `wait`
-    /// ([`AggregateProvider::waiting`]).
-    pub fn aggregate_waiting(&self, wait: Duration) -> AggregateProvider {
-        AggregateProvider::waiting(self.members.clone(), wait)
+    /// The shared members for one search. When `somebody_waits` for it,
+    /// OpenAlex is asked as long as it answers at all; otherwise the last of
+    /// its allowance is left alone ([`Unhurried`]). A caller who waits no
+    /// longer than `wait` says so ([`AggregateProvider::waiting`]).
+    pub fn aggregate_for(&self, somebody_waits: bool, wait: Option<Duration>) -> AggregateProvider {
+        let members = if somebody_waits {
+            &self.members
+        } else {
+            &self.members_unhurried
+        };
+        match wait {
+            Some(wait) => AggregateProvider::waiting(members.clone(), wait),
+            None => AggregateProvider::new(members.clone(), AGGREGATE_TIMEOUT),
+        }
     }
 
     /// Providers consulted, in order, to find a PDF URL for a DOI:
@@ -203,9 +230,9 @@ impl ProviderSet {
     }
 }
 
-fn guarded<P: PaperProvider + 'static>(
+fn guarded(
     name: &'static str,
-    inner: P,
+    inner: Arc<dyn PaperProvider>,
     rate_limit_ms: u64,
     resilience: &ResilienceConfig,
 ) -> anyhow::Result<Arc<dyn PaperProvider>> {
@@ -214,7 +241,7 @@ fn guarded<P: PaperProvider + 'static>(
         Duration::from_millis(rate_limit_ms),
         resilience,
     )?);
-    Ok(Arc::new(ResilientProvider::new(Arc::new(inner), guard)))
+    Ok(Arc::new(ResilientProvider::new(inner, guard)))
 }
 
 #[cfg(test)]
@@ -353,6 +380,166 @@ mod tests {
         let (failed, paths) = aggregate_search_against_a_down_server(Some("key")).await;
         assert!(failed.iter().any(|n| n == "core"), "{failed:?}");
         assert!(paths.iter().any(|p| p.starts_with("/v3/")), "{paths:?}");
+    }
+
+    /// An OpenAlex that says of its allowance what `left` holds then, and
+    /// refuses a search it no longer pays for the way the real one does. The
+    /// other providers are down.
+    async fn openalex_with(left: Arc<std::sync::atomic::AtomicU64>, renewed_in: u64) -> MockServer {
+        use std::sync::atomic::Ordering;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::path_regex("^/openalex/works.*"))
+            .respond_with(move |request: &wiremock::Request| {
+                let is_search = request.url.path() == "/openalex/works";
+                let left = left.load(Ordering::SeqCst);
+                let (status, body) = match (is_search, left >= 10) {
+                    (true, false) => (429, serde_json::json!({"reason": "daily_budget"})),
+                    (true, true) => (
+                        200,
+                        serde_json::json!({
+                            "meta": {"count": 1, "per_page": 5, "page": 1},
+                            "results": [{"id": "W1", "display_name": "A paper on honey bees"}]
+                        }),
+                    ),
+                    (false, _) if request.url.path().ends_with("too-fast") => {
+                        (429, serde_json::json!({}))
+                    }
+                    (false, _) => (200, serde_json::json!({"id": "W1", "display_name": "One"})),
+                };
+                ResponseTemplate::new(status)
+                    .insert_header("X-RateLimit-Limit", "10000")
+                    .insert_header("X-RateLimit-Remaining", left.to_string())
+                    .insert_header("X-RateLimit-Prepaid-Remaining-USD", "0")
+                    .insert_header("X-RateLimit-Onetime-Remaining", "0")
+                    .insert_header("X-RateLimit-Reset", renewed_in.to_string())
+                    .insert_header("Retry-After", renewed_in.to_string())
+                    .set_body_json(body)
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn set_asking_openalex_at(server: &MockServer) -> ProviderSet {
+        let mut config = Config::default();
+        let p = &mut config.providers;
+        for (base_url, interval_ms) in [
+            (&mut p.arxiv.base_url, &mut p.arxiv.rate_limit_interval_ms),
+            (
+                &mut p.semantic_scholar.base_url,
+                &mut p.semantic_scholar.rate_limit_interval_ms,
+            ),
+            (
+                &mut p.europe_pmc.base_url,
+                &mut p.europe_pmc.rate_limit_interval_ms,
+            ),
+            (
+                &mut p.crossref.base_url,
+                &mut p.crossref.rate_limit_interval_ms,
+            ),
+        ] {
+            *base_url = format!("{}/down", server.uri());
+            *interval_ms = 1;
+        }
+        p.openalex.base_url = format!("{}/openalex", server.uri());
+        p.openalex.rate_limit_interval_ms = 1;
+        config.resilience.retry_max_attempts = 0;
+        config.resilience.cb_failure_threshold = 2;
+        ProviderSet::new(&config).unwrap()
+    }
+
+    fn on_bees() -> SearchQuery {
+        SearchQuery {
+            query: "honey bees".into(),
+            search_type: crate::models::SearchType::Keywords,
+            max_results: 5,
+            offset: 0,
+            date_filter: None,
+            sort_by: crate::models::SortBy::Relevance,
+            min_citations: None,
+        }
+    }
+
+    /// What OpenAlex failed with in a search of all, or `None` when it answered.
+    async fn openalex_failure(set: &ProviderSet, somebody_waits: bool) -> Option<String> {
+        let failures = match set
+            .aggregate_for(somebody_waits, None)
+            .search_by_query(&on_bees())
+            .await
+        {
+            Ok(found) => found.provider_failures,
+            Err(PaperError::ProvidersFailed { failures, .. }) => failures,
+            Err(other) => panic!("{other}"),
+        };
+        failures
+            .into_iter()
+            .find(|failure| failure.provider == "openalex")
+            .map(|failure| failure.error)
+    }
+
+    async fn searches_that_reached(server: &MockServer) -> usize {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/openalex/works")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn the_last_of_openalexs_allowance_is_left_to_whoever_waits() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let left = Arc::new(AtomicU64::new(2010));
+        let server = openalex_with(left.clone(), 3600).await;
+        let set = set_asking_openalex_at(&server);
+
+        // A fifth of 10,000 credits is kept: above it anybody is answered.
+        assert_eq!(openalex_failure(&set, false).await, None);
+        left.store(2000, Ordering::SeqCst);
+        assert_eq!(openalex_failure(&set, false).await, None, "not known yet");
+        let asked = searches_that_reached(&server).await;
+
+        let refused = openalex_failure(&set, false).await.expect("kept");
+        assert!(
+            refused.contains("somebody_waits") && refused.contains("in 60 min"),
+            "{refused}"
+        );
+        assert_eq!(
+            searches_that_reached(&server).await,
+            asked,
+            "not even asked"
+        );
+        for _ in 0..3 {
+            assert_eq!(openalex_failure(&set, true).await, None);
+        }
+        assert_eq!(searches_that_reached(&server).await, asked + 3);
+    }
+
+    #[tokio::test]
+    async fn a_spent_allowance_stops_searches_until_it_is_renewed_and_nothing_else() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let left = Arc::new(AtomicU64::new(0));
+        let server = openalex_with(left.clone(), 2).await;
+        let set = set_asking_openalex_at(&server);
+
+        // The first search learns it, the others are answered without asking,
+        // more of them than the two failures that open the circuit breaker.
+        for _ in 0..4 {
+            let refused = openalex_failure(&set, true).await.expect("used up");
+            assert!(refused.contains("used up"), "{refused}");
+        }
+        assert_eq!(searches_that_reached(&server).await, 1);
+        // A lookup by DOI costs nothing and goes on.
+        let one = set.provider(&ProviderArg::OpenAlex);
+        assert!(one.get_by_doi("10.1234/one").await.unwrap().is_some());
+        // One that is refused was asked too fast, whatever is left of the day.
+        assert!(matches!(
+            one.get_by_doi("10.1234/too-fast").await,
+            Err(PaperError::RateLimited { .. })
+        ));
+
+        left.store(10_000, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(openalex_failure(&set, true).await, None, "renewed");
     }
 
     #[test]

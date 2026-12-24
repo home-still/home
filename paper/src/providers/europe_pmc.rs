@@ -55,6 +55,10 @@ struct EpmcFullTextUrl {
     url: String,
 }
 
+/// How much more a paper counts that says the query word for word than one
+/// that holds its words.
+const WORD_FOR_WORD_WEIGHT: u32 = 100;
+
 pub struct EuropePmcProvider {
     client: Client,
     base_url: String,
@@ -112,7 +116,7 @@ impl EuropePmcProvider {
         }
     }
 
-    fn build_search_url(&self, query: &SearchQuery) -> String {
+    fn build_search_url(&self, query: &SearchQuery) -> Result<String, PaperError> {
         let search_query = match query.search_type {
             SearchType::Title => format!(
                 "TITLE:\"{}\"",
@@ -122,7 +126,14 @@ impl EuropePmcProvider {
                 "AUTH:\"{}\"",
                 super::query_utils::escape_phrase(&query.query)
             ),
-            _ => super::query_utils::maybe_quote_phrase(&query.query),
+            // Without a weight the words put the paper of that very title
+            // behind a hundred others.
+            _ if super::query_utils::is_plain(&query.query) => super::query_utils::every_word(
+                &query.query,
+                |said| format!("\"{said}\"^{WORD_FOR_WORD_WEIGHT}"),
+                str::to_string,
+            )?,
+            _ => query.query.clone(),
         };
 
         let search_query = if let Some(ref df) = query.date_filter {
@@ -137,7 +148,8 @@ impl EuropePmcProvider {
                     inclusive.format("%Y-%m-%d").to_string()
                 })
                 .unwrap_or_else(|| "2999-12-31".to_string());
-            format!("{} FIRST_PDATE:[{} TO {}]", search_query, from, to)
+            // Parenthesised: `a OR b FIRST_PDATE:[…]` filters only `b`.
+            format!("({search_query}) AND FIRST_PDATE:[{from} TO {to}]")
         } else {
             search_query
         };
@@ -153,9 +165,9 @@ impl EuropePmcProvider {
         let encoded: String =
             url::form_urlencoded::byte_serialize(search_query.as_bytes()).collect();
 
-        format!("{}/webservices/rest/search?query={}&format=json&resultType=core&pageSize={}&cursorMark=*{}",
+        Ok(format!("{}/webservices/rest/search?query={}&format=json&resultType=core&pageSize={}&cursorMark=*{}",
           self.base_url, encoded, page_size, sort_param
-        )
+        ))
     }
 }
 
@@ -193,7 +205,7 @@ impl PaperProvider for EuropePmcProvider {
                     .into(),
             ));
         }
-        let url = self.build_search_url(query);
+        let url = self.build_search_url(query)?;
         let response = self.client.get(&url).send().await?;
 
         check_response(&response, "europe_pmc")?;
@@ -277,6 +289,52 @@ mod tests {
         };
         let err = provider.search_by_query(&query).await.unwrap_err();
         assert!(matches!(err, PaperError::InvalidInput(_)), "{err:?}");
+    }
+
+    /// The `query` Europe PMC would be sent.
+    fn sent(search_type: SearchType, text: &str, dates: Option<&str>) -> String {
+        let provider = EuropePmcProvider::new(&EuropePmcConfig::default()).unwrap();
+        let query = SearchQuery {
+            query: text.to_string(),
+            search_type,
+            max_results: 10,
+            offset: 0,
+            date_filter: dates.map(|text| crate::models::DateFilter::parse(text).unwrap()),
+            sort_by: SortBy::default(),
+            min_citations: None,
+        };
+        let url = url::Url::parse(&provider.build_search_url(&query).unwrap()).unwrap();
+        let sent = url
+            .query_pairs()
+            .find(|(key, _)| key == "query")
+            .map(|(_, value)| value.into_owned());
+        sent.expect("a search always sends a query")
+    }
+
+    #[test]
+    fn plain_words_are_words_and_an_expression_goes_as_it_is_written() {
+        assert_eq!(
+            sent(SearchType::Keywords, "naps and memory", None),
+            "\"naps and memory\"^100 OR (naps AND memory)"
+        );
+        assert_eq!(
+            sent(SearchType::Keywords, "naps OR \"slow sleep\"", None),
+            "naps OR \"slow sleep\""
+        );
+        assert_eq!(
+            sent(SearchType::Title, "naps and memory", None),
+            "TITLE:\"naps and memory\""
+        );
+    }
+
+    #[test]
+    fn the_dates_bind_the_whole_expression_not_just_its_last_term() {
+        // `sleep OR honeybee FIRST_PDATE:[…]` found 1,980,194 works where
+        // 91,309 are of those dates (2026-12-24).
+        assert_eq!(
+            sent(SearchType::Keywords, "sleep OR honeybee", Some(">=2026-01")),
+            "(sleep OR honeybee) AND FIRST_PDATE:[2026-01-01 TO 2999-12-31]"
+        );
     }
 
     #[test]

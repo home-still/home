@@ -25,6 +25,18 @@ to one provider. Each provider also has `base_url` and `timeout_secs` (default
 left out (logged once: `CORE provider disabled: no
 paper.providers.core.api_key`), and `--provider core` reports the missing key.
 
+### What OpenAlex gives away in a day
+
+OpenAlex counts what is asked of it against a day's allowance: with a free
+key a thousand searches (`X-RateLimit-Limit` in its answers), while looking
+one work up by its DOI costs nothing. Every answer says how much is left and
+when it is renewed, and home-still goes by that:
+
+- When it is used up, searches do without OpenAlex until it is renewed, and
+  say so in `provider_failures`; lookups by DOI go on.
+- The last fifth (`kept_for_people_percent`) is kept for searches a person
+  waits for: `discover` with `somebody_waits`, and `hs paper search`.
+
 ## Search
 
 | Flag | Values | Default |
@@ -53,7 +65,13 @@ is no recency term.
 
 ### Query syntax
 
-- Plain multi-word text is searched as a phrase.
+- On arXiv, Europe PMC and CORE plain words ask for the papers that hold every
+  one of them, wherever they stand, and a paper that says the whole query word
+  for word comes first. The small words no index holds (`the`, `of`, `and` …)
+  and those that only ask (`how`, `does`, `what` …) are not asked for.
+  OpenAlex, Semantic Scholar and CrossRef get the words as they are typed and
+  rank by their own measure.
+- `--type title` and `--type author` ask for what is typed as one phrase.
 - On arXiv, `AND`, `OR` and `NOT` between terms are operators, and
   `"quoted phrases"` stay together. Two terms with no operator between them
   mean `AND`. An unclosed quote is an error.
@@ -78,7 +96,8 @@ order and stops at the first that yields one:
 1. arXiv, for arXiv DOIs (`10.48550/arXiv.…`).
 2. MDPI, for DOIs starting `10.3390/` (all MDPI journals are open access).
 3. Unpaywall, when `paper.download.unpaywall_email` is set.
-4. PubMed Central.
+4. PubMed Central: the newest version its cloud service for programs
+   (`pmc-oa-opendata`) has a PDF of.
 5. The providers' own links: Semantic Scholar, Europe PMC, CORE (with a key),
    OpenAlex, CrossRef.
 

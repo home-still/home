@@ -7,6 +7,7 @@ use crate::config::ArxivConfig;
 use crate::error::PaperError;
 use crate::models::{Paper, SearchQuery, SearchResult, SearchType, SortBy};
 use crate::ports::provider::PaperProvider;
+use crate::providers::query_utils;
 use crate::providers::response::{retry_after, status_error};
 
 pub struct ArxivProvider {
@@ -26,19 +27,16 @@ fn parse_published_date(s: &str) -> Option<chrono::NaiveDate> {
     chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
-/// Boolean operators arXiv's query language understands. They stay operators;
-/// only the terms between them get a field prefix.
-const OPERATORS: [&str; 4] = ["AND", "OR", "NOT", "ANDNOT"];
-
 /// `text` as an arXiv search expression over the field named by `prefix`
 /// (`all:`, `ti:`, `au:`).
 ///
-/// Plain multi-word text is one quoted phrase. Otherwise every term gets the
-/// prefix, operators pass through untouched (prefixing one — `all:AND` — made
-/// arXiv reject the whole request), a `"quoted phrase"` stays one term, and
-/// two terms with no operator between them are joined by `AND`.
+/// Plain words of several are one quoted phrase: a title or a name is asked
+/// for as it is said. Otherwise every term gets the prefix, operators pass
+/// through untouched (prefixing one — `all:AND` — made arXiv reject the whole
+/// request), a `"quoted phrase"` stays one term, and two terms with no
+/// operator between them are joined by `AND`.
 fn field_expression(prefix: &str, text: &str) -> Result<String, PaperError> {
-    if super::query_utils::is_phrase_query(text) {
+    if query_utils::is_plain(text) && text.split_whitespace().nth(1).is_some() {
         return Ok(format!("{prefix}\"{text}\""));
     }
     let mut parts: Vec<String> = Vec::new();
@@ -47,7 +45,7 @@ fn field_expression(prefix: &str, text: &str) -> Result<String, PaperError> {
     let mut previous_was_term = false;
     for word in text.split_whitespace() {
         let term = if phrase.is_empty() {
-            if OPERATORS.contains(&word) {
+            if query_utils::OPERATORS.contains(&word) {
                 parts.push(word.to_string());
                 previous_was_term = false;
                 continue;
@@ -141,12 +139,19 @@ impl ArxivProvider {
             _ => "all:",
         };
 
-        let search_query = if matches!(query.search_type, SearchType::DOI) {
+        let search_query = match query.search_type {
             // An identifier, not search text: one quoted phrase, whatever
             // punctuation (parentheses, colons) the DOI carries.
-            format!("{search_prefix}\"{}\"", query.query.replace('"', " "))
-        } else {
-            field_expression(search_prefix, &query.query)?
+            SearchType::DOI => format!("{search_prefix}\"{}\"", query.query.replace('"', " ")),
+            SearchType::Title | SearchType::Author => {
+                field_expression(search_prefix, &query.query)?
+            }
+            _ if query_utils::is_plain(&query.query) => query_utils::every_word(
+                &query.query,
+                |said| format!("{search_prefix}\"{said}\""),
+                |word| format!("{search_prefix}{word}"),
+            )?,
+            _ => field_expression(search_prefix, &query.query)?,
         };
         let search_query = if let Some(ref df) = query.date_filter {
             let from = df
@@ -444,7 +449,14 @@ mod tests {
     fn plain_text_and_quoted_phrases_keep_their_meaning() {
         let sent = |text: &str| search_query_for(SearchType::Keywords, text, None).unwrap();
         assert_eq!(sent("CRISPR"), "all:CRISPR");
-        assert_eq!(sent("deep learning"), "all:\"deep learning\"");
+        assert_eq!(
+            sent("deep learning for robots"),
+            "all:\"deep learning for robots\" OR (all:deep AND all:learning AND all:robots)"
+        );
+        assert_eq!(
+            search_query_for(SearchType::Title, "deep learning for robots", None).unwrap(),
+            "ti:\"deep learning for robots\""
+        );
         assert_eq!(
             sent("\"deep learning\" attention"),
             "all:\"deep learning\" AND all:attention"

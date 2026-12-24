@@ -87,10 +87,11 @@ pub enum ScribeCmd {
         #[arg(long)]
         server: Option<String>,
     },
-    /// Subscribe to `papers.ingested` and `scribe.boxes` on the configured
-    /// event bus. Each ingested document is converted via the scribe
-    /// server and its markdown uploaded back to storage; each `scribe.boxes`
-    /// request has the PDF's word-box sidecar built and stored.
+    /// Subscribe to `papers.asked`, `papers.ingested` and `scribe.boxes` on
+    /// the configured event bus. Each ingested document is converted via the
+    /// scribe server and its markdown uploaded back to storage, a paper
+    /// somebody waits for (`papers.asked`) before all others; each
+    /// `scribe.boxes` request has the PDF's word-box sidecar built and stored.
     WatchEvents {
         /// Server URL override
         #[arg(long)]
@@ -422,6 +423,7 @@ pub(crate) async fn cmd_watch_events(
     use hs_scribe::event_watch::{
         convert_and_upload, run_side_by_side, run_subscriber, IngestedEvent,
     };
+    use hs_scribe::places::Places;
 
     // Every PDF the watcher dispatches is counted by pdfium first; a host
     // without libpdfium must not subscribe, ack events and then refuse each
@@ -462,7 +464,7 @@ pub(crate) async fn cmd_watch_events(
     // and a VLM-class failure (`Escalate`, e.g. `olmocr_zero_pages`) falls
     // through to the NEXT tier. WITHIN a tier, `pick_server` distributes
     // whole papers across that tier's hosts by least-loaded readiness, and a
-    // per-tier semaphore caps how many convert AT ONCE.
+    // tier's places cap how many convert AT ONCE.
     //
     // rc.346 collapsed every server into ONE backend-blind pool: that
     // restored per-paper distribution but LOST the backend chain, because
@@ -473,11 +475,8 @@ pub(crate) async fn cmd_watch_events(
     // dispatched to. Tiering keeps rc.346's intra-tier least-loaded while
     // restoring the config.rs-documented top-to-bottom backend escalation.
     let tier_order = backend_tier_order(&labelled_servers);
-    let mut built_tiers: Vec<(
-        String,
-        ServicePool<ScribeClient>,
-        Arc<tokio::sync::Semaphore>,
-    )> = Vec::with_capacity(tier_order.len());
+    let mut built_tiers: Vec<(String, ServicePool<ScribeClient>, Places)> =
+        Vec::with_capacity(tier_order.len());
     let mut total_cap = 0usize;
     for backend in &tier_order {
         let clients: Vec<ScribeClient> = labelled_servers
@@ -487,11 +486,7 @@ pub(crate) async fn cmd_watch_events(
             .collect::<Result<_>>()?;
         let cap = backend_tier_cap(&labelled_servers, backend);
         total_cap += cap;
-        built_tiers.push((
-            backend.clone(),
-            ServicePool::new(clients),
-            Arc::new(tokio::sync::Semaphore::new(cap)),
-        ));
+        built_tiers.push((backend.clone(), ServicePool::new(clients), Places::new(cap)));
     }
     let tiers = Arc::new(built_tiers);
     let timeout_policy = Arc::new(cfg.timeout_policy.clone());
@@ -514,9 +509,9 @@ pub(crate) async fn cmd_watch_events(
     let stores_for_handler = stores.clone();
     // Global admission cap = sum of the per-tier concurrency caps, so the
     // watcher admits exactly as many concurrent papers as the tiers can
-    // actually run. The per-tier semaphores enforce the per-backend split;
+    // actually run. The tiers' places enforce the per-backend split;
     // this bounds total in-flight handlers so a large JetStream backlog can't
-    // spawn unbounded tasks all parked on a tier semaphore.
+    // spawn unbounded tasks all parked in one tier's line.
     let concurrency = total_cap.max(1);
     tracing::info!(
         tiers = ?tier_order,
@@ -538,19 +533,20 @@ pub(crate) async fn cmd_watch_events(
     // and the watcher exits, so the supervisor restarts both.
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let conversions = run_subscriber(
-        &specs::PAPERS_INGESTED,
+        &[&specs::PAPERS_ASKED, &specs::PAPERS_INGESTED],
         bus.clone(),
         concurrency,
         drain_timeout,
         ack_wait,
         stopped.clone(),
-        move |event: IngestedEvent| {
+        move |event: IngestedEvent, subject| {
             let storage = storage_for_handler.clone();
             let bus = bus_for_handler.clone();
             let stores = stores_for_handler.clone();
             let tiers = tiers.clone();
             let timeout_policy = timeout_policy.clone();
             let epub_limits = epub_limits.clone();
+            let somebody_waits = subject == specs::PAPERS_ASKED.subject;
             async move {
                 // Dispatch through the backend tiers in order. The first tier
                 // (primary backend) gets the paper via its own least-loaded pick.
@@ -590,21 +586,20 @@ pub(crate) async fn cmd_watch_events(
                         Err(e) => return Err(e),
                     };
 
-                for (backend, pool, tier_sem) in tiers.iter() {
-                    // Acquire this backend's concurrency permit BEFORE picking a
-                    // host — this caps how many converts the tier runs at once
-                    // (config `concurrency`), so a heavy model can't fan out to
-                    // the host's full advertised slot count and thrash it. Held
-                    // across the convert, released when the permit drops at the
-                    // end of this loop iteration (so the next tier / next event
-                    // sees a freed slot). The semaphore is never closed, so
-                    // `acquire` only errors on a closed semaphore — treat that as
-                    // transient and fall through.
-                    let _tier_permit = match tier_sem.acquire().await {
-                        Ok(permit) => permit,
+                for (backend, pool, places) in tiers.iter() {
+                    // Take one of this backend's places BEFORE picking a host —
+                    // this caps how many converts the tier runs at once (config
+                    // `concurrency`), so a heavy model can't fan out to the
+                    // host's full advertised slot count and thrash it. Held
+                    // across the convert and given back at the end of this loop
+                    // iteration, so the next tier / next event gets it. While
+                    // the first tier is down or escalating, more papers are
+                    // here than have a place: one somebody waits for goes first.
+                    let _place = match places.take(somebody_waits).await {
+                        Ok(place) => place,
                         Err(e) => {
                             last_err = Some(hs_scribe::event_watch::HandlerError::Transient(
-                                anyhow::anyhow!("tier semaphore closed: {e}"),
+                                anyhow::anyhow!("no place at {backend}: {e}"),
                             ));
                             continue;
                         }
@@ -778,13 +773,13 @@ pub(crate) async fn cmd_watch_events(
 
     let storage_for_boxes = storage.clone();
     let boxes = run_subscriber(
-        &specs::SCRIBE_BOXES,
+        &[&specs::SCRIBE_BOXES],
         bus.clone(),
         box_concurrency,
         drain_timeout,
         ack_wait,
         stopped,
-        move |event: BoxesEvent| {
+        move |event: BoxesEvent, _| {
             let storage = storage_for_boxes.clone();
             let stores = stores.clone();
             let servers = box_servers.clone();

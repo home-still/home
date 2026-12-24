@@ -1,8 +1,12 @@
+use std::convert::Infallible;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Result;
+use futures_util::stream::Peekable;
 use futures_util::StreamExt;
 use hs_common::event_bus::{ConsumerSpec, EventBus};
 use hs_common::storage::Storage;
@@ -896,22 +900,61 @@ pub async fn preflight_token(servers: &[String], convert_timeout: Duration) -> R
 const MAX_UNSTARTED_NAKS: usize = 256;
 const UNSTARTED_NAK_BUDGET: Duration = Duration::from_secs(5);
 
-/// NAK (immediate redelivery) `held` plus whatever the consumer has already
-/// buffered for this process, bounded in count and time, and log the number.
-async fn nak_unstarted(
-    stream: &mut hs_common::event_bus::EventStream,
-    mut held: Vec<hs_common::event_bus::Event>,
-) {
-    let deadline = tokio::time::Instant::now() + UNSTARTED_NAK_BUDGET;
-    while held.len() < MAX_UNSTARTED_NAKS {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let wait = left.min(Duration::from_millis(200));
-        if wait.is_zero() {
-            break;
+/// One subject's events, as a subscriber reads them.
+struct Line {
+    subject: &'static str,
+    events: Peekable<hs_common::event_bus::EventStream>,
+}
+
+/// Listen to every line, taking no event, for as long as this is awaited. A
+/// line that was empty when it was last asked must not be left alone while
+/// the slots are busy: the broker's heartbeats then go unread, and half a
+/// minute of that is a delivery error.
+async fn listen(lines: &mut [Line]) -> Infallible {
+    std::future::poll_fn(|cx| {
+        for line in lines.iter_mut() {
+            let _ = Pin::new(&mut line.events).poll_peek(cx);
         }
-        match tokio::time::timeout(wait, stream.next()).await {
-            Ok(Some(Ok(event))) => held.push(event),
-            _ => break,
+        Poll::Pending
+    })
+    .await
+}
+
+/// The next event of the first of `lines` that has one, and that line's
+/// subject. `None` in its place: that line has ended.
+async fn next_in(
+    lines: &mut [Line],
+) -> (
+    &'static str,
+    Option<anyhow::Result<hs_common::event_bus::Event>>,
+) {
+    std::future::poll_fn(|cx| {
+        for line in lines.iter_mut() {
+            if let Poll::Ready(next) = line.events.poll_next_unpin(cx) {
+                return Poll::Ready((line.subject, next));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// NAK (immediate redelivery) whatever the consumers have already buffered
+/// for this process, bounded in count and time, and log the number.
+async fn nak_unstarted(lines: &mut [Line]) {
+    let deadline = tokio::time::Instant::now() + UNSTARTED_NAK_BUDGET;
+    let mut held: Vec<hs_common::event_bus::Event> = Vec::new();
+    for line in lines {
+        while held.len() < MAX_UNSTARTED_NAKS {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let wait = left.min(Duration::from_millis(200));
+            if wait.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(wait, line.events.next()).await {
+                Ok(Some(Ok(event))) => held.push(event),
+                _ => break,
+            }
         }
     }
     if held.is_empty() {
@@ -941,11 +984,16 @@ async fn stop_requested(stop: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// Pull-consume `spec`'s subject from JetStream and dispatch each event to
-/// `handler`. The consumer is durable, so messages survive subscriber
-/// restarts — unlike the core NATS queue-subscribe that preceded it, which
-/// lost in-flight work on watcher restart (rc.278 post-mortem: ~2,156
-/// papers silently dropped).
+/// Pull-consume the subjects of `specs` from JetStream and dispatch each
+/// event, with its subject, to `handler`. The consumers are durable, so messages survive
+/// subscriber restarts — unlike the core NATS queue-subscribe that preceded
+/// it, which lost in-flight work on watcher restart (rc.278 post-mortem:
+/// ~2,156 papers silently dropped).
+///
+/// All of them share the `concurrency` slots, and whenever one is free it
+/// goes to an event of the first of `specs` that has any. A slot is taken
+/// before the event: one pulled while every slot is busy would go before an
+/// event of an earlier subject that comes meanwhile.
 ///
 /// Ack policy:
 /// - `Ok(())` → `ack`. Message retired.
@@ -981,7 +1029,7 @@ async fn stop_requested(stop: &mut tokio::sync::watch::Receiver<bool>) {
 /// ack/nak; the ones still running after it are abandoned, named in an
 /// ERROR log, and redelivered after `ack_wait`.
 pub async fn run_subscriber<P, F, Fut>(
-    spec: &ConsumerSpec,
+    specs: &[&ConsumerSpec],
     bus: Arc<dyn EventBus>,
     concurrency: usize,
     drain_timeout: Duration,
@@ -991,18 +1039,29 @@ pub async fn run_subscriber<P, F, Fut>(
 ) -> Result<()>
 where
     P: serde::de::DeserializeOwned + Keyed + Send + 'static,
-    F: Fn(P) -> Fut + Send + Sync + 'static,
+    F: Fn(P, &'static str) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<(), HandlerError>> + Send + 'static,
 {
-    let subject = spec.subject;
-    let mut stream = bus.consume(spec).await?;
     let progress = hs_common::event_bus::progress_interval(ack_wait);
     let concurrency = concurrency.max(1);
-    tracing::info!(
-        concurrency,
-        "scribe consuming {subject} (durable: {})",
-        spec.durable_name
-    );
+    let mut lines = Vec::with_capacity(specs.len());
+    for spec in specs {
+        lines.push(Line {
+            subject: spec.subject,
+            events: bus.consume(spec).await?.peekable(),
+        });
+        tracing::info!(
+            concurrency,
+            "scribe consuming {} (durable: {})",
+            spec.subject,
+            spec.durable_name
+        );
+    }
+    let consumed = specs
+        .iter()
+        .map(|spec| spec.subject)
+        .collect::<Vec<_>>()
+        .join(" and ");
 
     // Cap in-flight dispatches so the watcher doesn't spawn thousands of
     // tasks at once. The loop naturally blocks on `acquire_owned` when
@@ -1017,11 +1076,13 @@ where
     let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel::<anyhow::Error>();
     let mut fatal: Option<anyhow::Error> = None;
     let mut stopped = false;
-    // Events pulled from the broker whose handler never started.
-    let mut unstarted: Vec<hs_common::event_bus::Event> = Vec::new();
+    // Where the events ended, when a line did without saying why.
+    let mut ended = None;
     loop {
-        let next = tokio::select! {
-            next = stream.next() => next,
+        // Waiting for a slot and waiting for an event are both points where
+        // a fatal error or a stop must be seen.
+        let permit = tokio::select! {
+            biased;
             Some(e) = fatal_rx.recv() => {
                 fatal = Some(e);
                 break;
@@ -1030,12 +1091,31 @@ where
                 stopped = true;
                 break;
             }
+            permit = sem.clone().acquire_owned() => {
+                permit.map_err(|_| anyhow::anyhow!("scribe worker semaphore closed"))?
+            }
+            never = listen(&mut lines) => match never {},
         };
-        let Some(next) = next else { break };
+        let (subject, next) = tokio::select! {
+            biased;
+            Some(e) = fatal_rx.recv() => {
+                fatal = Some(e);
+                break;
+            }
+            () = stop_requested(&mut stop) => {
+                stopped = true;
+                break;
+            }
+            next = next_in(&mut lines) => next,
+        };
         let event = match next {
-            Ok(event) => event,
-            Err(e) => {
-                delivery_error = Some(e);
+            Some(Ok(event)) => event,
+            Some(Err(e)) => {
+                delivery_error = Some((subject, e));
+                break;
+            }
+            None => {
+                ended = Some(subject);
                 break;
             }
         };
@@ -1055,25 +1135,6 @@ where
             }
         };
 
-        // Waiting for a slot is also a point where a fatal error or a stop
-        // must be seen: the event in hand has not started, and goes back
-        // unstarted.
-        let permit = tokio::select! {
-            biased;
-            Some(e) = fatal_rx.recv() => {
-                fatal = Some(e);
-                unstarted.push(event);
-                break;
-            }
-            () = stop_requested(&mut stop) => {
-                stopped = true;
-                unstarted.push(event);
-                break;
-            }
-            permit = sem.clone().acquire_owned() => {
-                permit.map_err(|_| anyhow::anyhow!("scribe worker semaphore closed"))?
-            }
-        };
         let handler = Arc::clone(&handler);
         let fatal_tx = fatal_tx.clone();
         let key = parsed.key().to_string();
@@ -1089,7 +1150,7 @@ where
             let result = match hs_common::event_bus::with_progress_heartbeat(
                 &event,
                 progress,
-                hs_common::panic_guard::catch_panic(async move { handler(parsed).await }),
+                hs_common::panic_guard::catch_panic(async move { handler(parsed, subject).await }),
             )
             .await
             {
@@ -1162,7 +1223,7 @@ where
     // it now instead of after `ack_wait` (hours). Only an orderly exit can do
     // this: a crash or the pdfium exit-70 leaves such events invisible until
     // `ack_wait` expires.
-    nak_unstarted(&mut stream, unstarted).await;
+    nak_unstarted(&mut lines).await;
 
     // Let handlers that are already running finish their ack/nak, within
     // the drain timeout.
@@ -1184,15 +1245,16 @@ where
         return Err(e);
     }
     if stopped {
-        tracing::info!("scribe stopped consuming {subject} on request{abandoned_note}");
+        tracing::info!("scribe stopped consuming {consumed} on request{abandoned_note}");
         return Ok(());
     }
     Err(match delivery_error {
-        Some(e) => e.context(format!(
+        Some((subject, e)) => e.context(format!(
             "event delivery for {subject} failed: the consumer is no longer receiving{abandoned_note}"
         )),
         None => anyhow::anyhow!(
-            "event stream ended: the consumer or broker connection for {subject} is gone{abandoned_note}"
+            "event stream ended: the consumer or broker connection for {} is gone{abandoned_note}",
+            ended.unwrap_or(&consumed)
         ),
     })
 }
@@ -1259,8 +1321,12 @@ pub(crate) mod tests {
                 .push((subject.to_string(), serde_json::from_slice(payload)?));
             Ok(())
         }
-        async fn consume(&self, _spec: &ConsumerSpec) -> anyhow::Result<EventStream> {
-            let events = std::mem::take(&mut *self.to_consume.lock().unwrap());
+        async fn consume(&self, spec: &ConsumerSpec) -> anyhow::Result<EventStream> {
+            let (events, others): (Vec<Event>, Vec<Event>) =
+                std::mem::take(&mut *self.to_consume.lock().unwrap())
+                    .into_iter()
+                    .partition(|event| event.subject == spec.subject);
+            *self.to_consume.lock().unwrap() = others;
             let failure = self.then_fail.lock().unwrap().take();
             let items = events
                 .into_iter()
@@ -1785,13 +1851,13 @@ pub(crate) mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in = seen.clone();
         let result = run_subscriber(
-            &specs::PAPERS_INGESTED,
+            &[&specs::PAPERS_INGESTED],
             bus,
             concurrency,
             Duration::from_secs(30),
             ACK_WAIT,
             never_stopped(),
-            move |e: IngestedEvent| {
+            move |e: IngestedEvent, _| {
                 let seen = seen_in.clone();
                 async move {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1957,13 +2023,13 @@ pub(crate) mod tests {
         let handled_in = handled.clone();
         let started = std::time::Instant::now();
         let result = run_subscriber(
-            &specs::PAPERS_INGESTED,
+            &[&specs::PAPERS_INGESTED],
             bus,
             2,
             Duration::from_secs(30),
             ACK_WAIT,
             never_stopped(),
-            move |_event: IngestedEvent| {
+            move |_event: IngestedEvent, _| {
                 let url = url.clone();
                 let handled = handled_in.clone();
                 async move {
@@ -2004,13 +2070,13 @@ pub(crate) mod tests {
         let handled = Arc::new(AtomicUsize::new(0));
         let handled_in = handled.clone();
         let result = run_subscriber(
-            &specs::PAPERS_INGESTED,
+            &[&specs::PAPERS_INGESTED],
             bus,
             1,
             Duration::from_secs(5),
             ACK_WAIT,
             never_stopped(),
-            move |_e: IngestedEvent| {
+            move |_e: IngestedEvent, _| {
                 let handled = handled_in.clone();
                 async move {
                     handled.fetch_add(1, Ordering::SeqCst);
@@ -2036,6 +2102,165 @@ pub(crate) mod tests {
         assert_eq!(logs[0].decisions(), [Settlement::Nak(Some(NAK_BACKOFF))]);
         for log in &logs[1..] {
             assert_eq!(log.decisions(), [Settlement::Nak(None)]);
+        }
+    }
+
+    /// How long a line of [`LiveBus`] that was found empty may be left alone,
+    /// and how often its broker gives a sign of life: the 30 s and 15 s of
+    /// the NATS client, shortened.
+    const PATIENCE: Duration = Duration::from_millis(200);
+    const HEARTBEAT: Duration = Duration::from_millis(50);
+
+    /// A bus whose events come while the subscriber runs, and whose lines end
+    /// as those of the NATS client do when nobody listens to them.
+    #[derive(Default)]
+    struct LiveBus(Mutex<Vec<(&'static str, tokio::sync::mpsc::UnboundedReceiver<Event>)>>);
+
+    impl LiveBus {
+        fn line(&self, spec: &ConsumerSpec) -> tokio::sync::mpsc::UnboundedSender<Event> {
+            let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+            self.0.lock().unwrap().push((spec.subject, receive));
+            send
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EventBus for LiveBus {
+        async fn publish(&self, _subject: &str, _payload: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn consume(&self, spec: &ConsumerSpec) -> anyhow::Result<EventStream> {
+            let mut lines = self.0.lock().unwrap();
+            let at = lines
+                .iter()
+                .position(|(subject, _)| *subject == spec.subject)
+                .expect("the test opened this line");
+            let (_, mut events) = lines.swap_remove(at);
+            let mut heartbeat = tokio::time::interval(HEARTBEAT);
+            let mut silence = None;
+            Ok(Box::pin(futures_util::stream::poll_fn(move |cx| {
+                let waited = silence.get_or_insert_with(|| Box::pin(tokio::time::sleep(PATIENCE)));
+                if waited.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(Err(anyhow::anyhow!("missed idle heartbeat"))));
+                }
+                if let Poll::Ready(event) = events.poll_recv(cx) {
+                    silence = None;
+                    return Poll::Ready(event.map(Ok));
+                }
+                while heartbeat.poll_tick(cx).is_ready() {
+                    silence = None;
+                }
+                Poll::Pending
+            })))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paper_somebody_waits_for_goes_before_those_that_stood_in_line_already() {
+        let bus = Arc::new(LiveBus::default());
+        let ordinary = bus.line(&specs::PAPERS_INGESTED);
+        let asked = bus.line(&specs::PAPERS_ASKED);
+        let paper = |subject: &str, key: &str| {
+            Event::inert(subject, format!(r#"{{"key":"{key}"}}"#).into_bytes())
+        };
+        for key in ["first.pdf", "second.pdf", "third.pdf"] {
+            ordinary.send(paper("papers.ingested", key)).unwrap();
+        }
+        let (starts, mut started) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (finish, may_finish) = tokio::sync::watch::channel(false);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(run_subscriber(
+            &[&specs::PAPERS_ASKED, &specs::PAPERS_INGESTED],
+            bus,
+            1,
+            Duration::from_secs(5),
+            ACK_WAIT,
+            stopped,
+            move |event: IngestedEvent, _| {
+                let (starts, mut may_finish) = (starts.clone(), may_finish.clone());
+                async move {
+                    starts.send(event.key).unwrap();
+                    may_finish.wait_for(|finish| *finish).await.unwrap();
+                    Ok(())
+                }
+            },
+        ));
+
+        // The one slot is taken, for longer than a line may be left alone,
+        // when somebody asks for a paper. Two others came before it.
+        assert_eq!(started.recv().await.unwrap(), "first.pdf");
+        tokio::time::sleep(3 * PATIENCE).await;
+        asked.send(paper("papers.asked", "asked.pdf")).unwrap();
+        finish.send_replace(true);
+
+        let mut order = Vec::new();
+        for _ in 0..3 {
+            order.push(started.recv().await.unwrap());
+        }
+        assert_eq!(order, ["asked.pdf", "second.pdf", "third.pdf"]);
+        stop.send_replace(true);
+        run.await.unwrap().unwrap();
+    }
+
+    /// The same with a broker and its real heartbeats. HS_NATS_URL names one
+    /// that holds nothing (`nats-server -js`).
+    #[tokio::test]
+    async fn on_a_broker_a_long_conversion_ends_no_line_and_the_paper_waited_for_is_next() {
+        use hs_common::event_bus::nats::{NatsBus, NatsConfig};
+        let Ok(url) = std::env::var("HS_NATS_URL") else {
+            eprintln!("skipping: set HS_NATS_URL to run");
+            return;
+        };
+        let config = NatsConfig {
+            url,
+            ..NatsConfig::default()
+        };
+        let bus = Arc::new(NatsBus::connect(config).await.unwrap());
+        for key in ["first.pdf", "second.pdf", "third.pdf"] {
+            let payload = format!(r#"{{"key":"{key}"}}"#);
+            bus.publish("papers.ingested", payload.as_bytes())
+                .await
+                .unwrap();
+        }
+        let (starts, mut started) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (finish, may_finish) = tokio::sync::watch::channel(false);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(run_subscriber(
+            &[&specs::PAPERS_ASKED, &specs::PAPERS_INGESTED],
+            bus.clone(),
+            1,
+            Duration::from_secs(5),
+            ACK_WAIT,
+            stopped,
+            move |event: IngestedEvent, _| {
+                let (starts, mut may_finish) = (starts.clone(), may_finish.clone());
+                async move {
+                    starts.send(event.key).unwrap();
+                    may_finish.wait_for(|finish| *finish).await.unwrap();
+                    Ok(())
+                }
+            },
+        ));
+
+        assert_eq!(started.recv().await.unwrap(), "first.pdf");
+        tokio::time::sleep(Duration::from_secs(75)).await;
+        bus.publish("papers.asked", br#"{"key":"asked.pdf"}"#)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        finish.send_replace(true);
+
+        let mut order = Vec::new();
+        for _ in 0..3 {
+            order.push(started.recv().await.unwrap());
+        }
+        assert_eq!(order, ["asked.pdf", "second.pdf", "third.pdf"]);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.send_replace(true);
+        run.await.unwrap().unwrap();
+        for spec in [&specs::PAPERS_ASKED, &specs::PAPERS_INGESTED] {
+            let depth = bus.queue_depth(spec).await.unwrap();
+            assert_eq!(depth.outstanding(), 0, "{}", spec.subject);
         }
     }
 
@@ -2073,13 +2298,13 @@ pub(crate) mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in = seen.clone();
         let err = run_subscriber(
-            &specs::PAPERS_INGESTED,
+            &[&specs::PAPERS_INGESTED],
             bus,
             2,
             Duration::from_secs(30),
             ACK_WAIT,
             never_stopped(),
-            move |e: IngestedEvent| {
+            move |e: IngestedEvent, _| {
                 let seen = seen_in.clone();
                 async move {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2111,13 +2336,13 @@ pub(crate) mod tests {
         // Concurrency 1: the permit the panicking task held must be released
         // or the event after it would never be dispatched.
         let result = run_subscriber(
-            &specs::PAPERS_INGESTED,
+            &[&specs::PAPERS_INGESTED],
             bus,
             1,
             Duration::from_secs(30),
             ACK_WAIT,
             never_stopped(),
-            move |e: IngestedEvent| {
+            move |e: IngestedEvent, _| {
                 let seen = seen_in.clone();
                 async move {
                     if e.key == "poison.pdf" {
@@ -2153,13 +2378,13 @@ pub(crate) mod tests {
         *bus.then_fail.lock().unwrap() = Some("missed idle heartbeat".into());
         let started = std::time::Instant::now();
         let err = run_subscriber(
-            &specs::PAPERS_INGESTED,
+            &[&specs::PAPERS_INGESTED],
             bus,
             2,
             Duration::from_millis(300),
             ACK_WAIT,
             never_stopped(),
-            move |e: IngestedEvent| async move {
+            move |e: IngestedEvent, _| async move {
                 if e.key == "stuck.pdf" {
                     std::future::pending::<()>().await;
                 }
@@ -2197,13 +2422,13 @@ pub(crate) mod tests {
         *bus.to_consume.lock().unwrap() = vec![slow, fast];
         *bus.then_fail.lock().unwrap() = Some("stream closed".into());
         let _ = run_subscriber(
-            &specs::PAPERS_INGESTED,
+            &[&specs::PAPERS_INGESTED],
             bus,
             2,
             Duration::from_secs(30),
             Duration::from_millis(150),
             never_stopped(),
-            move |e: IngestedEvent| async move {
+            move |e: IngestedEvent, _| async move {
                 if e.key == "slow.pdf" {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 }
@@ -2238,13 +2463,13 @@ pub(crate) mod tests {
         let started_in = started.clone();
         // Concurrency 1: the second event can only wait for the slot.
         let run = tokio::spawn(run_subscriber(
-            &specs::SCRIBE_BOXES,
+            &[&specs::SCRIBE_BOXES],
             bus,
             1,
             Duration::from_secs(30),
             ACK_WAIT,
             stopped,
-            move |_e: IngestedEvent| {
+            move |_e: IngestedEvent, _| {
                 let started = started_in.clone();
                 async move {
                     started.notify_one();
@@ -2271,11 +2496,11 @@ pub(crate) mod tests {
         let healthy = Arc::new(FakeBus::default());
         healthy.stay_open.store(true, Ordering::SeqCst);
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let handle = |_e: IngestedEvent| async { Ok(()) };
+        let handle = |_e: IngestedEvent, _| async { Ok(()) };
         let both = run_side_by_side(
             stop,
             run_subscriber(
-                &specs::SCRIBE_BOXES,
+                &[&specs::SCRIBE_BOXES],
                 healthy,
                 1,
                 Duration::from_secs(5),
@@ -2284,7 +2509,7 @@ pub(crate) mod tests {
                 handle,
             ),
             run_subscriber(
-                &specs::PAPERS_INGESTED,
+                &[&specs::PAPERS_INGESTED],
                 failing,
                 1,
                 Duration::from_secs(5),

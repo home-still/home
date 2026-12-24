@@ -55,7 +55,8 @@ struct CrAuthor {
 
 #[derive(Debug, Deserialize)]
 struct CrAffiliation {
-    name: String,
+    /// Absent where the publisher deposited only an identifier of the place.
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,7 +122,7 @@ impl CrossRefProvider {
                     .affiliation
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|aff| aff.name)
+                    .filter_map(|aff| aff.name)
                     .collect();
                 Author { name, affiliations }
             })
@@ -287,5 +288,64 @@ impl PaperProvider for CrossRefProvider {
             .map_err(|e| PaperError::ParseError(format!("Failed to parse CrossRef work: {}", e)))?;
 
         Ok(Some(self.cr_work_to_paper(body.message)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// One affiliation given by its identifier alone lost the caller the
+    /// whole list of a hundred works (2026-12-24).
+    #[tokio::test]
+    async fn an_affiliation_without_a_name_does_not_cost_the_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "message": {
+                    "total-results": 2,
+                    "items": [
+                        {
+                            "DOI": "10.1234/one",
+                            "title": ["Placed by an identifier"],
+                            "author": [{
+                                "family": "Doe",
+                                "affiliation": [
+                                    {"id": [{"id": "https://ror.org/000", "id-type": "ROR"}]},
+                                    {"name": "University of Two"}
+                                ]
+                            }]
+                        },
+                        {"DOI": "10.1234/two", "title": ["The other work"]}
+                    ]
+                }
+            })))
+            .mount(&server)
+            .await;
+        let crossref = CrossRefProvider::new(&CrossRefConfig {
+            base_url: server.uri(),
+            ..CrossRefConfig::default()
+        })
+        .unwrap();
+        let query = SearchQuery {
+            query: "bees".to_string(),
+            search_type: SearchType::Keywords,
+            max_results: 10,
+            offset: 0,
+            date_filter: None,
+            sort_by: SortBy::default(),
+            min_citations: None,
+        };
+
+        let found = crossref.search_by_query(&query).await.unwrap();
+
+        assert_eq!(found.papers.len(), 2);
+        assert_eq!(found.papers[0].authors[0].name, "Doe");
+        assert_eq!(
+            found.papers[0].authors[0].affiliations,
+            ["University of Two"]
+        );
     }
 }

@@ -104,7 +104,12 @@ impl CoreProvider {
                 "authors:\"{}\"",
                 super::query_utils::escape_phrase(&query.query)
             ),
-            _ => super::query_utils::maybe_quote_phrase(&query.query),
+            _ if super::query_utils::is_plain(&query.query) => super::query_utils::every_word(
+                &query.query,
+                |said| format!("\"{said}\""),
+                str::to_string,
+            )?,
+            _ => query.query.clone(),
         };
 
         // Date filter (year-only precision) — must come before q moves into params

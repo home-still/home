@@ -93,7 +93,7 @@ Each provider has `base_url`, `timeout_secs` (at least 1) and `rate_limit_interv
 | Provider key | `base_url` default | `timeout_secs` | `rate_limit_interval_ms` | Extra keys |
 |---|---|---|---|---|
 | `arxiv` | `https://export.arxiv.org/api/query` | `30` | `3000` | none |
-| `openalex` | `https://api.openalex.org` | `30` | `100` | `api_key` (none) |
+| `openalex` | `https://api.openalex.org` | `30` | `100` | `api_key` (none); `kept_for_people_percent` (`20`, 0 to 100): the share of a day's allowance left for searches a person waits for |
 | `semantic_scholar` | `https://api.semanticscholar.org` | `30` | `1100` | `api_key` (none); `max_retry_after_secs` (`30`, at least 1): the longest a `Retry-After` may make a request sleep |
 | `europe_pmc` | `https://www.ebi.ac.uk/europepmc` | `30` | `200` | none |
 | `crossref` | `https://api.crossref.org` | `30` | `100` | `mailto` (none): a single email address |

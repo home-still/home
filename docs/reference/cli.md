@@ -69,7 +69,7 @@ hs scribe [OPTIONS] <COMMAND>
 | Command | Description |
 |---|---|
 | `hs scribe convert` | Convert a PDF to markdown (sends to scribe server). |
-| `hs scribe watch-events` | Consume `papers.ingested` and `scribe.boxes` events from the event bus: convert each ingested document through the scribe servers and write the markdown back to storage, and build and store the word boxes of each PDF that is asked for. |
+| `hs scribe watch-events` | Consume `papers.asked`, `papers.ingested` and `scribe.boxes` events from the event bus: convert each ingested document through the scribe servers and write the markdown back to storage, and build and store the word boxes of each PDF that is asked for. |
 | `hs scribe inbox` | Sweep `papers/manually_downloaded/` in storage, move each file to its place under `papers/`, and publish `papers.ingested` so conversion starts. |
 | `hs scribe reconvert` | Clear a document's conversion stamps and derived artifacts, then republish `papers.ingested` so the watcher converts it again. |
 | `hs scribe boxes` | Word-box sidecars: where every word of a PDF sits on its page, which is what lets a quotation be highlighted in the document it is from. |
@@ -113,7 +113,7 @@ hs scribe convert paper.pdf --out paper.md --server http://<gpu-host>:7433
 
 ### `hs scribe watch-events`
 
-Consume `papers.ingested` and `scribe.boxes` events from the event bus: convert each ingested document through the scribe servers and write the markdown back to storage, and build and store the word boxes of each PDF that is asked for.
+Consume `papers.asked`, `papers.ingested` and `scribe.boxes` events from the event bus: convert each ingested document through the scribe servers and write the markdown back to storage, and build and store the word boxes of each PDF that is asked for.
 
 ```text
 hs scribe watch-events [OPTIONS]
@@ -123,9 +123,9 @@ hs scribe watch-events [OPTIONS]
 |---|---|---|
 | `--server <SERVER>` | none | Scribe server URL. Replaces `scribe.servers` for this run and forms a single tier. |
 
-Runs until stopped. It needs `storage:`, `events:` (a NATS backend) and `scribe.servers`, and it refuses to start on a host where libpdfium cannot be bound. It reads two queues side by side.
+Runs until stopped. It needs `storage:`, `events:` (a NATS backend) and `scribe.servers`, and it refuses to start on a host where libpdfium cannot be bound. Conversions and word boxes run side by side.
 
-Conversions (`papers.ingested`): the source's key says which store it belongs to (`papers/` is the `academic` store's prefix, and each other store has its own), and the markdown and the catalog entry are stored in that store. A key under no store's prefix, and a file type the store does not take, are refused for good. A `.md` or `.txt` source is not sent to a server: its text is stored as the markdown, with its line endings made `\n`; it must be UTF-8 and at most 16 MiB. For the other types, servers are grouped into tiers by `backend`, in `scribe.servers` order; a paper goes to the first tier and falls through to the next when a backend-class failure occurs. Within a tier the least-loaded server takes the paper. A tier converts at most the sum of its servers' `concurrency` at once. When a PDF's markdown is stored, the watcher publishes `scribe.boxes` for it.
+Conversions (`papers.asked`, `papers.ingested`): whenever a slot is free it goes to a paper somebody waits for (`papers.asked`), and to the others when there is none. The source's key says which store it belongs to (`papers/` is the `academic` store's prefix, and each other store has its own), and the markdown and the catalog entry are stored in that store. A key under no store's prefix, and a file type the store does not take, are refused for good. A `.md` or `.txt` source is not sent to a server: its text is stored as the markdown, with its line endings made `\n`; it must be UTF-8 and at most 16 MiB. For the other types, servers are grouped into tiers by `backend`, in `scribe.servers` order; a paper goes to the first tier and falls through to the next when a backend-class failure occurs. Within a tier the least-loaded server takes the paper. A tier converts at most the sum of its servers' `concurrency` at once. When a PDF's markdown is stored, the watcher publishes `scribe.boxes` for it.
 
 Word boxes (`scribe.boxes`): the watcher reads the PDF from storage, posts it to a scribe server's `/scribe/boxes`, checks that the sidecar it gets back was built from those bytes, and stores it under the store's `boxes/` prefix. The servers in `scribe.servers` take the requests in turn, whatever their tier, and as many requests run at once as there are servers; when a server cannot answer, the next is tried. A request for a key that is not where a store keeps a PDF, or for a PDF no server can read, is dropped with the reason logged. Any other failure is retried until `events.nats.max_deliver` deliveries are used up; `hs scribe boxes status` shows what is still missing and `hs scribe boxes catch-up` queues it again.
 

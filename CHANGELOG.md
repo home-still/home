@@ -11,6 +11,30 @@ Changes that need action when upgrading. Binaries and full notes: GitHub Release
 - **Memory.** The MCP server gives the memory of DuckDB back a minute after the last
   search of the OpenAlex corpus, and the scribe server that of the converter. An
   open `hs status` no longer reads the whole catalog for each page.
+- **Plain words are words.** A search of the online providers (`discover`,
+  `hs paper search`) asks arXiv, Europe PMC and CORE for the papers that hold
+  every word of a plain query, where it asked for the whole of it as one
+  phrase and found nothing for most topics. Put the words in double quotes to
+  ask for the phrase. A date filter behind an `OR` binds the whole query at
+  Europe PMC now, not just its last word.
+- **PubMed Central's papers come again.** PMC's article pages answer a program
+  with a page for browsers, so no paper came from there; they are fetched
+  from its cloud service for programs now.
+- **OpenAlex's day.** New key `paper.providers.openalex.kept_for_people_percent`
+  (default 20): the share of OpenAlex's daily allowance left for searches a
+  person waits for. A program that asks for somebody passes `somebody_waits`
+  to `discover`; `hs paper search` counts as one.
+- **A paper somebody waits for goes first.** `acquire` takes `somebody_waits`
+  and announces the paper on `papers.asked`, which the scribe watcher reads
+  before `papers.ingested`. **Action:** restart every scribe watcher before
+  the MCP server: a watcher of an older release does not read `papers.asked`,
+  and what is announced there waits for one that does. `hs status` and the
+  `status` tool say the queue's depth is unknown until a new watcher has
+  started once.
+- **Watchers take one event at a time.** They used to hold as many as
+  `events.nats.max_ack_pending` for which they had no slot yet: no other
+  watcher could take those, a crash hid them until `ack_wait` was over, and
+  the `status` tool counted them as in progress.
 
 ## v0.1.0
 
