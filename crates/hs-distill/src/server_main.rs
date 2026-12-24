@@ -5,10 +5,7 @@ use clap::Parser;
 use hs_common::stores::Stores;
 use hs_distill::api::DistillServerState;
 use hs_distill::config::DistillServerConfig;
-use hs_distill::embed_device::{
-    ollama_embed_device, verify_embed_capacity, DEVICE_CUDA, OLLAMA_EMBED_MODEL,
-    OLLAMA_EMBED_MODEL_SETUP,
-};
+use hs_distill::embedder::{Embedder, DEVICE_CUDA, EMBED_MODEL};
 use hs_distill::myelin::MyelinStore;
 use hs_distill::server;
 use hs_distill::store::DocumentStore;
@@ -69,36 +66,28 @@ async fn async_main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("myelin is not usable at {}: {e}", config.myelin_url))?;
     tracing::info!(%backend, url = %config.myelin_url, "myelin reachable");
 
-    let ollama = hs_common::http::client_builder()
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(config.ollama_timeout_secs))
-        .build()
-        .context("building the ollama HTTP client")?;
-    let device = ollama_embed_device(&ollama, &config.ollama_url)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "cannot verify where {OLLAMA_EMBED_MODEL} runs: {e}. An ollama without the \
-                 model needs: {OLLAMA_EMBED_MODEL_SETUP}"
-            )
-        })?;
+    let embedder = Embedder::new(&config.embed_url)?;
+    let device = embedder.prove().await.map_err(|e| {
+        anyhow::anyhow!(
+            "{EMBED_MODEL} at {} cannot be indexed with: {e}",
+            config.embed_url
+        )
+    })?;
     if device != DEVICE_CUDA {
         anyhow::bail!(
-            "ollama runs {OLLAMA_EMBED_MODEL} on `{device}`, not fully on the GPU. Distill \
-             embedding never runs on the CPU: fix ollama's CUDA (driver, libraries, free VRAM)"
+            "{EMBED_MODEL} at {} reads as slowly as a CPU. Distill embedding never runs on the \
+             CPU: fix that server's CUDA (driver, libraries, free VRAM)",
+            config.embed_url
         );
     }
-    verify_embed_capacity(&ollama, &config.ollama_url)
-        .await
-        .map_err(|e| anyhow::anyhow!("{OLLAMA_EMBED_MODEL} cannot embed a long chunk: {e}"))?;
-    tracing::info!(model = OLLAMA_EMBED_MODEL, %device, "embedding model on the GPU");
+    tracing::info!(model = EMBED_MODEL, %device, url = %config.embed_url, "embedding model on the GPU");
 
     let host = args.host.unwrap_or_else(|| config.host.clone());
     let port = args.port.unwrap_or(config.port);
     let myelin_url = config.myelin_url.clone();
     let state = Arc::new(DistillServerState::new(
         Arc::new(store),
-        ollama,
+        embedder,
         config,
         stores,
     ));

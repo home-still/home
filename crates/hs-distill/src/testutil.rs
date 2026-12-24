@@ -355,59 +355,75 @@ impl DocumentStore for FakeStore {
     }
 }
 
-/// Where the ollama stand-in says the embedding model is.
+/// How the embedder stand-in answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OllamaMode {
+pub(crate) enum EmbedderMode {
+    /// At once.
     Cuda,
+    /// Slower than [`GPU_ANSWERS_WITHIN`], each time.
     Cpu,
-    Partial,
+    /// Slower than that once, then like `Cuda`.
+    Loading,
     /// Every request is a 500.
     Down,
 }
 
-/// A loopback ollama: `/api/ps` reports the embedding model as resident
-/// where [`OllamaMode`] says (so no probe load is ever needed).
-pub(crate) struct FakeOllama {
+/// What a GPU is given in the tests for a probe of any length. A loopback
+/// answer takes a millisecond; the rest is for a busy test machine.
+pub(crate) const GPU_ANSWERS_WITHIN: Duration = Duration::from_millis(300);
+const CPU_ANSWERS_AFTER: Duration = Duration::from_millis(350);
+
+/// A loopback OpenAI-compatible embeddings endpoint that says it read every
+/// word it was sent.
+pub(crate) struct FakeEmbedder {
     pub http: FakeHttp,
-    pub mode: Arc<Mutex<OllamaMode>>,
+    pub mode: Arc<Mutex<EmbedderMode>>,
 }
 
-pub(crate) async fn fake_ollama(initial: OllamaMode) -> FakeOllama {
+impl FakeEmbedder {
+    pub fn embedder(&self) -> crate::embedder::Embedder {
+        crate::embedder::Embedder::new(&format!("{}/v1", self.http.url()))
+            .expect("the stand-in's URL is a valid one")
+            .with_a_gpu_that_reads_within(GPU_ANSWERS_WITHIN)
+    }
+}
+
+pub(crate) async fn fake_embedder(initial: EmbedderMode) -> FakeEmbedder {
     let mode = Arc::new(Mutex::new(initial));
-    let seen = mode.clone();
-    let http = serve(move |_| {
-        let (size, size_vram) = match *seen.lock() {
-            OllamaMode::Cuda => (1_200_u64, 1_200_u64),
-            OllamaMode::Cpu => (1_200, 0),
-            OllamaMode::Partial => (1_200, 600),
-            OllamaMode::Down => return Reply::Json(500, "ollama is down".into()),
-        };
+    let now = mode.clone();
+    let http = serve(move |request| {
+        let mut mode = now.lock();
+        match *mode {
+            EmbedderMode::Cuda => {}
+            EmbedderMode::Cpu => std::thread::sleep(CPU_ANSWERS_AFTER),
+            EmbedderMode::Loading => {
+                std::thread::sleep(CPU_ANSWERS_AFTER);
+                *mode = EmbedderMode::Cuda;
+            }
+            EmbedderMode::Down => return Reply::Json(500, "the embedder is down".into()),
+        }
+        let words = request.body.matches("the ").count();
         Reply::Json(
             200,
-            serde_json::json!({"models": [{
-                "name": crate::embed_device::OLLAMA_EMBED_MODEL,
-                "size": size, "size_vram": size_vram}]})
-            .to_string(),
+            serde_json::json!({"data": [{"embedding": [0.0]}], "usage": {"prompt_tokens": words + 2}})
+                .to_string(),
         )
     })
     .await;
-    FakeOllama { http, mode }
+    FakeEmbedder { http, mode }
 }
 
-/// A server state over fakes: the in-memory store, an ollama stand-in with
-/// the model on the GPU, and the small-chunk config.
-pub(crate) async fn fake_state() -> (crate::api::DistillServerState, Arc<FakeStore>, FakeOllama) {
-    let ollama = fake_ollama(OllamaMode::Cuda).await;
+/// A server state over fakes: the in-memory store, an embedder stand-in as
+/// fast as a GPU, and the small-chunk config.
+pub(crate) async fn fake_state() -> (crate::api::DistillServerState, Arc<FakeStore>, FakeEmbedder) {
+    let embedder = fake_embedder(EmbedderMode::Cuda).await;
     let store = Arc::new(FakeStore::default());
-    let config = DistillServerConfig {
-        ollama_url: ollama.http.url(),
-        ..small_chunk_config()
-    };
+    let config = small_chunk_config();
     let stores = Stores::with_personal_prefix(PERSONAL_PREFIX_DEFAULT)
         .expect("the default personal prefix is a valid one");
     let state =
-        crate::api::DistillServerState::new(store.clone(), reqwest::Client::new(), config, stores);
-    (state, store, ollama)
+        crate::api::DistillServerState::new(store.clone(), embedder.embedder(), config, stores);
+    (state, store, embedder)
 }
 
 /// A config small enough to produce several chunks from a few sentences:

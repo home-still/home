@@ -55,18 +55,20 @@ have.
    docker ps --filter name=nats
    ```
 
-3. On `<gpu-host>`, check myelin and Ollama:
+3. On `<gpu-host>`, check myelin and the embedder it asks:
 
    ```sh
    systemctl --user status myelin-mcp
-   ollama ps
+   curl -fsS <embed_url>/embeddings -H 'Content-Type: application/json' \
+     -d '{"model":"bge-m3-8k:latest","input":"the"}' | head -c 200
    ```
 
    The `myelin-mcp` service is active (the unit name is the one you gave it in
    [set up myelin](../tutorials/home-cloud-cluster.md#8-set-up-myelin-on-the-gpu-host);
    `myelin-mcp` has no `/health` route, so the distill server's health call
-   below is the check that it answers). `ollama ps` lists `bge-m3-8k:latest`
-   with its processor as `100% GPU`.
+   below is the check that it answers). `<embed_url>` is
+   `distill_server.embed_url`, by default an Ollama's
+   `http://localhost:11434/v1`; it answers with a vector in a few milliseconds.
 
 4. On `<gpu-host>`, check the card and the servers:
 

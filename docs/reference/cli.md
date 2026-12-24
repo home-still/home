@@ -1227,7 +1227,7 @@ hs serve distill [OPTIONS] [ACTION]
 | `--install` | off | Install as a system service and start it. |
 | `--uninstall` | off | Stop and remove the system service. |
 
-In the foreground the command runs the `hs-distill-server` binary on the given port. The server needs a myelin server at `distill_server.myelin_url` and Ollama at `distill_server.ollama_url`; it stops at start-up when myelin refuses one of its [stores](configuration.md#stores), and answers 503 on `/health` until the embedding model is on the GPU.
+In the foreground the command runs the `hs-distill-server` binary on the given port. The server needs a myelin server at `distill_server.myelin_url` and that server's embedder at `distill_server.embed_url`; it stops at start-up when myelin refuses one of its [stores](configuration.md#stores), and answers 503 on `/health` until the embedding model is on the GPU.
 
 `--install` writes the system unit `hs-serve-distill.service` (Linux, using `sudo`) or the LaunchAgent `com.home-still.distill` (macOS), enables it and starts it. `--uninstall` removes it.
 

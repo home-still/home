@@ -25,7 +25,7 @@ metadata.rs               record metadata from the catalog entry sent with a req
 reference_list.rs         reference-list detection: those chunks go to the references store
 store.rs                  the DocumentStore seam the server uses (tests use an in-memory fake)
 myelin.rs                 DocumentStore over a myelin MCP server: stores, records, search
-embed_device.rs           where Ollama runs the embedding model; the server refuses work off the GPU
+embedder.rs               the endpoint myelin embeds with: read whole and on the GPU, or no work is taken
 pipeline.rs               chunk → file by store → write for one document
 abstracts.rs              abstract selection and extraction for the abstracts store
 reconcile.rs              markdown / store / catalog reconciliation

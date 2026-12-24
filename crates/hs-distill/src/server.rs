@@ -215,7 +215,7 @@ async fn handle_search(
 mod tests {
     use super::*;
     use crate::client::ReadinessResponse;
-    use crate::testutil::{fake_state, prose, FakeOllama, FakeStore, OllamaMode};
+    use crate::testutil::{fake_state, prose, EmbedderMode, FakeEmbedder, FakeStore};
     use hs_common::stores::{ACADEMIC, PERSONAL};
 
     /// A real axum server on an ephemeral loopback port, over fakes.
@@ -247,11 +247,11 @@ mod tests {
         base: String,
         http: reqwest::Client,
         store: Arc<FakeStore>,
-        ollama: FakeOllama,
+        embedder: FakeEmbedder,
     }
 
     async fn start() -> Harness {
-        let (state, store, ollama) = fake_state().await;
+        let (state, store, embedder) = fake_state().await;
         let state = Arc::new(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -262,7 +262,7 @@ mod tests {
             base: format!("http://{addr}"),
             http: http_client(Some(TOKEN)),
             store,
-            ollama,
+            embedder,
         }
     }
 
@@ -300,7 +300,7 @@ mod tests {
             assert!(text.contains("content"), "{text}");
             assert!(!text.contains("UNIQUE-SECRET"), "{text}");
         }
-        assert!(h.ollama.http.recorded().is_empty());
+        assert!(h.embedder.http.recorded().is_empty());
         assert_eq!(h.store.ops(), []);
         assert!(h.store.state.lock().written.is_empty());
     }
@@ -371,7 +371,7 @@ mod tests {
             assert!(text.contains("unknown store"), "{url}: {text}");
         }
         assert_eq!(h.store.ops(), []);
-        assert!(h.ollama.http.recorded().is_empty());
+        assert!(h.embedder.http.recorded().is_empty());
     }
 
     #[tokio::test]
@@ -393,7 +393,7 @@ mod tests {
             assert!(text.contains("`store` is required"), "{url}: {text}");
         }
         assert_eq!(h.store.ops(), []);
-        assert!(h.ollama.http.recorded().is_empty());
+        assert!(h.embedder.http.recorded().is_empty());
 
         // A search that names none reads the default stores.
         let resp = h.post("/search", serde_json::json!({"query":"q"})).await;
@@ -507,7 +507,10 @@ mod tests {
             200
         );
 
-        *h.ollama.mode.lock() = OllamaMode::Cpu;
+        *h.embedder.mode.lock() = EmbedderMode::Cpu;
+        // An index finds it out; from then on the probes say so too.
+        let body = serde_json::json!({"path": "d.md", "content": prose(6), "store": ACADEMIC});
+        assert_eq!(h.post("/distill", body).await.status(), 503);
         let resp = h.http.get(h.url("/readiness")).send().await.unwrap();
         assert_eq!(resp.status(), 503);
         let body: ReadinessResponse = resp.json().await.unwrap();
@@ -519,7 +522,7 @@ mod tests {
             503
         );
 
-        *h.ollama.mode.lock() = OllamaMode::Cuda;
+        *h.embedder.mode.lock() = EmbedderMode::Cuda;
         h.store.state.lock().down = true;
         assert_eq!(
             h.http
@@ -617,7 +620,7 @@ mod tests {
         assert!(ready.is_ready());
         assert_eq!(ready.available_slots(), 1);
         let health = client.health().await.unwrap();
-        assert_eq!(health.embed_model, crate::embed_device::OLLAMA_EMBED_MODEL);
+        assert_eq!(health.embed_model, crate::embedder::EMBED_MODEL);
         assert_eq!(health.compute_device, "cuda");
         assert_eq!(health.backend_version, "fake-myelin 1.0.0");
 
@@ -703,7 +706,7 @@ mod tests {
             }
         }
         assert_eq!(h.store.ops(), [], "nothing may run unauthenticated");
-        assert!(h.ollama.http.recorded().is_empty());
+        assert!(h.embedder.http.recorded().is_empty());
 
         let open = http_client(None);
         for path in ["/health", "/readiness"] {

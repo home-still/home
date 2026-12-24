@@ -19,12 +19,12 @@ use crate::client::{
     MAX_DOC_LIST_LIMIT, MAX_SEARCH_LIMIT,
 };
 use crate::config::DistillServerConfig;
-use crate::embed_device::{ollama_embed_device, DEVICE_CUDA, OLLAMA_EMBED_MODEL};
+use crate::embedder::{Embedder, DEVICE_CUDA, EMBED_MODEL};
 use crate::error::DistillError;
 use crate::pipeline::{self, ContentProfile, IndexJob};
 use crate::store::{DocumentStore, SearchFilter};
 
-/// How long `/readiness` waits for each backend (myelin, ollama) before
+/// How long `/readiness` waits for each backend (myelin, its embedder) before
 /// reporting not-ready.
 const READINESS_BACKEND_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -150,9 +150,8 @@ pub struct DocList {
 
 pub struct DistillServerState {
     pub store: Arc<dyn DocumentStore>,
-    /// HTTP client for ollama, which runs the embedding model behind the
-    /// store (`config.ollama_url`).
-    pub ollama: reqwest::Client,
+    /// The endpoint that makes the store's vectors (`config.embed_url`).
+    pub embedder: Embedder,
     pub config: DistillServerConfig,
     /// The registry of stores. A request names one of them; the server
     /// serves every one that holds documents.
@@ -163,13 +162,13 @@ pub struct DistillServerState {
 impl DistillServerState {
     pub fn new(
         store: Arc<dyn DocumentStore>,
-        ollama: reqwest::Client,
+        embedder: Embedder,
         config: DistillServerConfig,
         stores: Stores,
     ) -> Self {
         Self {
             store,
-            ollama,
+            embedder,
             config,
             stores,
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -279,26 +278,25 @@ impl DistillServerState {
         Ok(counts)
     }
 
-    /// Where ollama has the embedding model: `"cuda"`, `"cpu"` or
-    /// `"partial"`.
-    async fn embedder_device(&self) -> Result<String, DistillError> {
-        ollama_embed_device(&self.ollama, &self.config.ollama_url).await
-    }
-
-    /// The embedder's device, provided it is fully on the GPU. Embedding
-    /// runs on the GPU or not at all: any other placement, and any failure
-    /// to find out, is [`ErrorKind::Unavailable`]. The cause is logged, not
-    /// returned (the open probes must not reveal it).
-    async fn require_gpu_embedder(&self) -> Result<String, ApiError> {
-        let device = self.embedder_device().await.map_err(|e| {
+    /// The embedder's device, provided it is a GPU. Embedding runs there or
+    /// not at all: any other device, and any failure to find out, is
+    /// [`ErrorKind::Unavailable`]. The cause is logged, not returned (the
+    /// open probes must not reveal it).
+    fn on_the_gpu(device: Result<&'static str, DistillError>) -> Result<String, ApiError> {
+        let device = device.map_err(|e| {
             tracing::warn!("embedder unavailable: {e}");
             ApiError::unavailable("embedder unavailable")
         })?;
         if device != DEVICE_CUDA {
-            tracing::warn!(%device, "the embedding model is not fully on the GPU");
+            tracing::warn!(%device, "the embedding model is not on the GPU");
             return Err(ApiError::unavailable("embedder not on GPU"));
         }
-        Ok(device)
+        Ok(device.to_string())
+    }
+
+    /// [`Self::on_the_gpu`] for the probes that come several times a minute.
+    async fn embedder_answers_on_the_gpu(&self) -> Result<String, ApiError> {
+        Self::on_the_gpu(self.embedder.answers().await)
     }
 
     // ── index ──────────────────────────────────────────────────────
@@ -341,7 +339,7 @@ impl DistillServerState {
         } = job;
         // Embedding happens inside the store's write; refuse to start one
         // while the model is not on the GPU.
-        let device = self.require_gpu_embedder().await?;
+        let device = Self::on_the_gpu(self.embedder.prove().await)?;
         let work = pipeline::index_document(
             IndexJob {
                 doc_id: &doc_id,
@@ -430,7 +428,7 @@ impl DistillServerState {
     pub async fn health(&self) -> Result<HealthResponse, ApiError> {
         // /health is unauthenticated: it says *that* a dependency is down,
         // never why (the cause is logged). Detail lives behind the token.
-        let compute_device = self.require_gpu_embedder().await?;
+        let compute_device = self.embedder_answers_on_the_gpu().await?;
         let backend_version = self.store.health().await.map_err(|e| {
             tracing::warn!("health: myelin unavailable: {e}");
             ApiError::unavailable("myelin unavailable")
@@ -440,7 +438,7 @@ impl DistillServerState {
             compute_device,
             version: env!("HS_VERSION").to_string(),
             backend_version,
-            embed_model: OLLAMA_EMBED_MODEL.into(),
+            embed_model: EMBED_MODEL.into(),
             pid: std::process::id(),
         })
     }
@@ -460,7 +458,12 @@ impl DistillServerState {
     }
 
     async fn not_ready_reason(&self) -> Option<String> {
-        match tokio::time::timeout(READINESS_BACKEND_TIMEOUT, self.require_gpu_embedder()).await {
+        match tokio::time::timeout(
+            READINESS_BACKEND_TIMEOUT,
+            self.embedder_answers_on_the_gpu(),
+        )
+        .await
+        {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::warn!("readiness: {e}");
@@ -488,8 +491,8 @@ impl DistillServerState {
             records_count: counts.values().sum(),
             documents_count: counts.len() as u64,
             documents_count_truncated: false,
-            compute_device: self.embedder_device().await?,
-            embed_model: OLLAMA_EMBED_MODEL.into(),
+            compute_device: self.embedder.answers().await?.to_string(),
+            embed_model: EMBED_MODEL.into(),
             myelin_url: self.config.myelin_url.clone(),
         })
     }
@@ -594,7 +597,9 @@ fn validate_doc_id(doc_id: &str) -> Result<(), ApiError> {
 mod tests {
     use super::*;
     use crate::client::ReadinessResponse;
-    use crate::testutil::{fake_state, prose, FakeOllama, FakeStore, OllamaMode, Op, BIBLIOGRAPHY};
+    use crate::testutil::{
+        fake_state, prose, EmbedderMode, FakeEmbedder, FakeStore, Op, BIBLIOGRAPHY,
+    };
     use hs_common::markdown::PAGE_SEPARATOR;
     use hs_common::service::protocol::ReadinessInfo;
     use hs_common::stores::{ABSTRACTS, ACADEMIC, MEMORY, PERSONAL, REFERENCES, SYNTHESES, WEB};
@@ -605,15 +610,15 @@ mod tests {
     struct Harness {
         state: DistillServerState,
         store: Arc<FakeStore>,
-        ollama: FakeOllama,
+        embedder: FakeEmbedder,
     }
 
     async fn harness() -> Harness {
-        let (state, store, ollama) = fake_state().await;
+        let (state, store, embedder) = fake_state().await;
         Harness {
             state,
             store,
-            ollama,
+            embedder,
         }
     }
 
@@ -841,7 +846,7 @@ mod tests {
 
         assert_eq!(h.store.ops(), [], "nothing may be written or deleted");
         assert!(h.store.state.lock().searches.is_empty());
-        assert!(h.ollama.http.recorded().is_empty());
+        assert!(h.embedder.http.recorded().is_empty());
     }
 
     #[tokio::test]
@@ -1099,7 +1104,7 @@ mod tests {
         let s = h.state.status(IN_ACADEMIC).await.unwrap();
         assert_eq!((s.records_count, s.documents_count), (5, 2));
         assert!(!s.documents_count_truncated);
-        assert_eq!(s.embed_model, OLLAMA_EMBED_MODEL);
+        assert_eq!(s.embed_model, EMBED_MODEL);
         assert_eq!(s.compute_device, "cuda");
         assert_eq!(s.store, ACADEMIC);
     }
@@ -1141,7 +1146,7 @@ mod tests {
     #[tokio::test]
     async fn status_reports_a_cpu_embedder_rather_than_hiding_it() {
         let h = harness().await;
-        *h.ollama.mode.lock() = OllamaMode::Cpu;
+        *h.embedder.mode.lock() = EmbedderMode::Cpu;
         assert_eq!(
             h.state.status(IN_ACADEMIC).await.unwrap().compute_device,
             "cpu"
@@ -1166,20 +1171,23 @@ mod tests {
         h.state.in_flight.store(0, Ordering::Relaxed);
 
         for (mode, want) in [
-            (OllamaMode::Cpu, "embedder not on GPU"),
-            (OllamaMode::Partial, "embedder not on GPU"),
-            (OllamaMode::Down, "embedder unavailable"),
+            (EmbedderMode::Cpu, "embedder not on GPU"),
+            (EmbedderMode::Down, "embedder unavailable"),
         ] {
-            *h.ollama.mode.lock() = mode;
+            *h.embedder.mode.lock() = mode;
+            let _ = h.state.embedder.prove().await; // as every index does
             let r = h.state.readiness().await;
             assert!(!r.ready, "{mode:?}");
             assert_eq!(r.available_slots(), 0);
             let reason = r.reason.unwrap();
             assert_eq!(reason, want, "{mode:?}");
-            assert!(!reason.contains("ollama is down"), "cause leaked: {reason}");
+            assert!(
+                !reason.contains("embedder is down"),
+                "cause leaked: {reason}"
+            );
         }
 
-        *h.ollama.mode.lock() = OllamaMode::Cuda;
+        *h.embedder.mode.lock() = EmbedderMode::Cuda;
         h.store.state.lock().down = true;
         let r = h.state.readiness().await;
         assert!(!r.ready);
@@ -1192,15 +1200,16 @@ mod tests {
         let ok = h.state.health().await.unwrap();
         assert_eq!(ok.status, "ok");
         assert_eq!(ok.compute_device, "cuda");
-        assert_eq!(ok.embed_model, OLLAMA_EMBED_MODEL);
+        assert_eq!(ok.embed_model, EMBED_MODEL);
         assert_eq!(ok.backend_version, "fake-myelin 1.0.0");
 
-        for mode in [OllamaMode::Cpu, OllamaMode::Partial, OllamaMode::Down] {
-            *h.ollama.mode.lock() = mode;
+        for mode in [EmbedderMode::Cpu, EmbedderMode::Down] {
+            *h.embedder.mode.lock() = mode;
+            let _ = h.state.embedder.prove().await; // as every index does
             assert_eq!(kind(h.state.health().await), ErrorKind::Unavailable);
         }
 
-        *h.ollama.mode.lock() = OllamaMode::Cuda;
+        *h.embedder.mode.lock() = EmbedderMode::Cuda;
         h.store.state.lock().down = true;
         assert_eq!(kind(h.state.health().await), ErrorKind::Unavailable);
     }
@@ -1216,12 +1225,12 @@ mod tests {
             "{ok}"
         );
 
-        *h.ollama.mode.lock() = OllamaMode::Down;
+        *h.embedder.mode.lock() = EmbedderMode::Down;
         let err = h.state.health().await.unwrap_err().to_string();
-        assert!(!err.contains("ollama is down"), "{err}");
-        assert!(!err.contains(&h.ollama.http.url()), "{err}");
+        assert!(!err.contains("embedder is down"), "{err}");
+        assert!(!err.contains(&h.embedder.http.url()), "{err}");
 
-        *h.ollama.mode.lock() = OllamaMode::Cuda;
+        *h.embedder.mode.lock() = EmbedderMode::Cuda;
         h.store.state.lock().down = true;
         let err = h.state.health().await.unwrap_err().to_string();
         assert!(err.contains("myelin unavailable"), "{err}");
@@ -1274,8 +1283,8 @@ mod tests {
     #[tokio::test]
     async fn indexing_is_refused_while_the_embedding_model_is_off_the_gpu() {
         let h = harness().await;
-        for mode in [OllamaMode::Cpu, OllamaMode::Partial, OllamaMode::Down] {
-            *h.ollama.mode.lock() = mode;
+        for mode in [EmbedderMode::Cpu, EmbedderMode::Down] {
+            *h.embedder.mode.lock() = mode;
             let job = h
                 .state
                 .prepare_index(index_req(Some("d.md"), Some(&prose(6)), IN_ACADEMIC))
