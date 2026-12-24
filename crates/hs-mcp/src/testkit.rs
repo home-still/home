@@ -286,7 +286,7 @@ pub fn server_with_openalex(dir: &std::path::Path) -> HomeStillMcp {
         Vec::new(),
         Vec::new(),
     );
-    d.openalex = OpenAlexCorpus::Ready(Arc::new(Mutex::new(conn)));
+    d.openalex = OpenAlexCorpus::of(conn).unwrap();
     HomeStillMcp::from_deps(d).unwrap()
 }
 
