@@ -7,7 +7,11 @@
 //! searches (`query`) or looks one work up (`doi`); a combination that the
 //! source cannot answer is refused, never answered with part of it dropped.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use duckdb::types::Value as Sql;
+use paper::ports::provider::PaperProvider;
 use rmcp::schemars;
 
 use crate::openalex::opt_value;
@@ -17,6 +21,9 @@ use crate::{to_json, HomeStillMcp};
 pub const DISCOVER_DEFAULT_LIMIT: u32 = 10;
 /// The most results one search returns.
 pub const DISCOVER_MAX_LIMIT: u32 = 200;
+/// The longest a search waits for the online providers, and how long it waits
+/// when the caller does not say.
+const DISCOVER_MAX_WAIT_SECS: u64 = paper::providers::set::AGGREGATE_TIMEOUT.as_secs();
 /// How many topic names an "unknown topic" refusal offers.
 const TOPIC_SUGGESTIONS: i64 = 10;
 
@@ -69,6 +76,10 @@ pub struct DiscoverParams {
     pub year_to: Option<u16>,
     #[schemars(description = "How many results a search returns: 1 to 200, 10 by default.")]
     pub limit: Option<u32>,
+    #[schemars(
+        description = "How many seconds a search of the online providers may take: 1 to 30, 30 by default. What has come in by then is the answer; a provider still answering is named in `provider_failures`. `source: \"providers\"` with a `query` only."
+    )]
+    pub wait_secs: Option<u64>,
 }
 
 /// One answerable request. Every combination of arguments is one of these
@@ -80,6 +91,7 @@ enum Request {
         year_from: Option<u16>,
         year_to: Option<u16>,
         limit: u32,
+        wait: Option<Duration>,
     },
     ProviderWork {
         doi: String,
@@ -121,6 +133,17 @@ fn result_limit(limit: Option<u32>) -> Result<u32, String> {
     }
 }
 
+/// How long the caller waits. Like `limit`, one outside the range is refused.
+fn provider_wait(wait_secs: Option<u64>) -> Result<Option<Duration>, String> {
+    match wait_secs {
+        None => Ok(None),
+        Some(n) if (1..=DISCOVER_MAX_WAIT_SECS).contains(&n) => Ok(Some(Duration::from_secs(n))),
+        Some(n) => Err(format!(
+            "`wait_secs` must be 1 to {DISCOVER_MAX_WAIT_SECS}, got {n}"
+        )),
+    }
+}
+
 /// Decide what a call asks for, or why it cannot be answered.
 fn plan(p: DiscoverParams) -> Result<Request, String> {
     let query = given(p.query, "query")?;
@@ -131,6 +154,14 @@ fn plan(p: DiscoverParams) -> Result<Request, String> {
         }
     }
     let has_years = p.year_from.is_some() || p.year_to.is_some();
+    let wait = provider_wait(p.wait_secs)?;
+    if wait.is_some() && (doi.is_some() || p.source != DiscoverSource::Providers) {
+        return Err(
+            "`wait_secs` limits a search of the online providers: give it with `query` and \
+             `source: \"providers\"`, or leave it out"
+                .to_string(),
+        );
+    }
     match (query, doi) {
         (Some(_), Some(_)) => Err(
             "give `query` or `doi`, not both: a query searches for many works, a DOI names one"
@@ -178,6 +209,7 @@ fn plan(p: DiscoverParams) -> Result<Request, String> {
                     year_from: p.year_from,
                     year_to: p.year_to,
                     limit,
+                    wait,
                 }),
                 (DiscoverKind::Works, DiscoverSource::Openalex) => Ok(Request::CorpusSearch {
                     query,
@@ -299,6 +331,7 @@ impl HomeStillMcp {
                 year_from,
                 year_to,
                 limit,
+                wait,
             } => {
                 let search = paper::models::SearchQuery {
                     query,
@@ -313,9 +346,11 @@ impl HomeStillMcp {
                 // failed (empty when every provider answered). A search
                 // where every provider failed is an error, so a partial
                 // result is never mistaken for a complete one.
-                let result = self
-                    .providers
-                    .provider(&paper::cli::ProviderArg::All)
+                let asked: Arc<dyn PaperProvider> = match wait {
+                    Some(wait) => Arc::new(self.providers.aggregate_waiting(wait)),
+                    None => self.providers.provider(&paper::cli::ProviderArg::All),
+                };
+                let result = asked
                     .search_by_query(&search)
                     .await
                     .map_err(|e| format!("the provider search failed: {e}"))?;
@@ -461,6 +496,7 @@ mod tests {
             year_from: None,
             year_to: None,
             limit: None,
+            wait_secs: None,
         }
     }
 
@@ -479,8 +515,37 @@ mod tests {
                 year_from: Some(2020),
                 year_to: None,
                 limit: DISCOVER_DEFAULT_LIMIT,
+                wait: None,
             }
         );
+    }
+
+    #[test]
+    fn a_search_of_the_providers_says_how_long_it_waits_and_nothing_else_does() {
+        let waiting = |source, query: Option<&str>, doi: Option<&str>, secs| {
+            plan(DiscoverParams {
+                query: query.map(Into::into),
+                doi: doi.map(Into::into),
+                wait_secs: Some(secs),
+                ..params(source)
+            })
+        };
+        let search = waiting(DiscoverSource::Providers, Some("bees"), None, 4).unwrap();
+        assert!(
+            matches!(search, Request::ProviderSearch { wait: Some(wait), .. } if wait == Duration::from_secs(4))
+        );
+        for secs in [0, DISCOVER_MAX_WAIT_SECS + 1] {
+            let refused = waiting(DiscoverSource::Providers, Some("bees"), None, secs).unwrap_err();
+            assert!(refused.contains("`wait_secs` must be 1 to 30"), "{refused}");
+        }
+        for refused in [
+            waiting(DiscoverSource::Openalex, Some("bees"), None, 4),
+            waiting(DiscoverSource::Providers, None, Some("10.1234/abc"), 4),
+        ] {
+            assert!(refused
+                .unwrap_err()
+                .contains("limits a search of the online providers"));
+        }
     }
 
     #[test]

@@ -161,13 +161,13 @@ Give exactly one of `query` and `doi`.
 
 | Request | Result |
 |---|---|
-| `source: "providers"`, `query` | `{source, works, provider_failures}`. `provider_failures` names each provider that did not answer; the call fails only when none did. |
+| `source: "providers"`, `query` | `{source, works, provider_failures}`. `provider_failures` names each provider that did not answer, or not within `wait_secs`; the call fails only when none did. |
 | `source: "providers"`, `doi` | `{source, work}`: one work's metadata. |
 | `source: "openalex"`, `query` | `{source, works}`: works that contain every term of the query, best match first. |
 | `source: "openalex"`, `doi` | `{source, work}`: the work with its `authors` and `topics`. |
 | `source: "openalex"`, `query`, `kind: "authors"` | `{source, topic, authors}`: the most cited authors of the topic `query` names, by its id (`T10001`) or its exact name. |
 
-The call fails when both or neither of `query` and `doi` are given, when `limit` is out of range, when `kind: "authors"` is asked of `providers` or with a `doi`, when a year filter is given to anything but a search for works, when the DOI is not in the source, and when the local corpus is not built.
+The call fails when both or neither of `query` and `doi` are given, when `limit` or `wait_secs` is out of range, when `wait_secs` is given to anything but a search of the `providers`, when `kind: "authors"` is asked of `providers` or with a `doi`, when a year filter is given to anything but a search for works, when the DOI is not in the source, and when the local corpus is not built.
 
 Changes state: no.
 
@@ -180,6 +180,7 @@ Changes state: no.
 | `year_from` | integer | none | Only works published in this year or later. |
 | `year_to` | integer | none | Only works published in this year or earlier. |
 | `limit` | integer | `10` | How many results a search returns, 1 to 200. |
+| `wait_secs` | integer | `30` | How many seconds a search of the `providers` may take, 1 to 30. A search waits for the slowest provider: with a shorter wait, what has come in by then is the answer. Being cut off this way does not count against a provider's circuit breaker. |
 
 ### `graph`
 
