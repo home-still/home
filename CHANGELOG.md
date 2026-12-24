@@ -2,6 +2,16 @@
 
 Changes that need action when upgrading. Binaries and full notes: GitHub Releases.
 
+## v0.1.1-rc.399
+
+- **The distill server's embedder.** `distill_server.embed_url` (`<host>/v1`) has
+  the distill server ask the embedder that also makes the vectors, instead of
+  keeping a model of its own on the card through Ollama. Set it, restart the
+  distill server, and the Ollama model is no longer loaded.
+- **Memory.** The MCP server gives the memory of DuckDB back a minute after the last
+  search of the OpenAlex corpus, and the scribe server that of the converter. An
+  open `hs status` no longer reads the whole catalog for each page.
+
 ## v0.1.0
 
 The first release that is not a release candidate: the same code as

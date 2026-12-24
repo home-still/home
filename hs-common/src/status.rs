@@ -390,14 +390,14 @@ pub struct HistoryEvent {
 /// suppressed so the feed shows organic activity. When `true`, those rows
 /// reappear annotated with `repair: true`.
 #[cfg(feature = "catalog")]
-pub fn build_history(
-    entries: &[(String, CatalogEntry)],
+pub fn build_history<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a CatalogEntry)>,
     limit: usize,
     include_repaired: bool,
 ) -> Vec<HistoryEvent> {
     let mut events: Vec<HistoryEvent> = Vec::new();
     for (stem, entry) in entries {
-        let name = entry.title.clone().unwrap_or_else(|| stem.clone());
+        let name = entry.title.clone().unwrap_or_else(|| stem.to_string());
         let repair_at: Option<&str> = entry.repair.as_ref().map(|r| r.repaired_at.as_str());
         if let Some(ref dl_at) = entry.downloaded_at {
             // Fingerprint: `downloaded_at` stamped by a prior
@@ -413,7 +413,7 @@ pub fn build_history(
                     .unwrap_or_default();
                 events.push(HistoryEvent {
                     activity: "Download".into(),
-                    stem: stem.clone(),
+                    stem: stem.to_string(),
                     name: name.clone(),
                     detail,
                     at: dl_at.clone(),
@@ -440,7 +440,7 @@ pub fn build_history(
             let detail = format!("{}pg {:.1}s", conv.total_pages, conv.duration_secs);
             events.push(HistoryEvent {
                 activity: "Convert".into(),
-                stem: stem.clone(),
+                stem: stem.to_string(),
                 name: name.clone(),
                 detail,
                 at: conv.converted_at.clone(),
@@ -458,7 +458,7 @@ pub fn build_history(
             if emb.chunks_indexed > 0 {
                 events.push(HistoryEvent {
                     activity: "Embed".into(),
-                    stem: stem.clone(),
+                    stem: stem.to_string(),
                     name: name.clone(),
                     detail: format!("{} chunks", emb.chunks_indexed),
                     at: emb.embedded_at.clone(),
@@ -477,7 +477,7 @@ pub fn build_history(
             // history pane instead of being silently absent.
             events.push(HistoryEvent {
                 activity: "EmbedSkip".into(),
-                stem: stem.clone(),
+                stem: stem.to_string(),
                 name: name.clone(),
                 detail: skip.reason.clone(),
                 at: skip.at.clone(),
@@ -509,21 +509,6 @@ fn count_ext(objs: &[crate::storage::ObjectMeta], ext: &str) -> u64 {
                     .is_some_and(|name| !name.starts_with("._"))
         })
         .count() as u64
-}
-
-/// Count objects under `prefix` whose filename ends with `.{ext}`.
-///
-/// A failed listing is an `Err`, never a count of 0: a storage outage must
-/// not read as an empty corpus.
-#[cfg(feature = "storage")]
-pub async fn count_ext_via(storage: &dyn Storage, prefix: &str, ext: &str) -> anyhow::Result<u64> {
-    use anyhow::Context;
-
-    let objs = storage
-        .list(prefix)
-        .await
-        .with_context(|| format!("list {prefix:?} to count .{ext} objects"))?;
-    Ok(count_ext(&objs, ext))
 }
 
 /// Source extensions scribe converts on the `papers.ingested` event path
@@ -583,9 +568,9 @@ pub struct UnconvertedStems {
     pub unstamped: u64,
 }
 
-/// Count distinct source stems under `papers_prefix` that have no markdown,
-/// in total and excluding the stems in `stamped` (rows stamped
-/// `conversion_failed`).
+/// Count the distinct source stems of the listing `papers` that have no file in
+/// the listing `markdown`, in total and excluding the stems in `stamped` (rows
+/// stamped `conversion_failed`).
 ///
 /// This is the honest basis for `pipeline_drift`. Comparing raw object
 /// counts (`pdfs + htmls + epubs` vs `markdown`) cannot answer "how many
@@ -609,25 +594,11 @@ pub struct UnconvertedStems {
 /// same way, so every stem counted in `unstamped` is one catch-up would
 /// queue.
 #[cfg(feature = "storage")]
-pub async fn count_unconverted_stems(
-    storage: &dyn Storage,
-    papers_prefix: &str,
-    markdown_prefix: &str,
+pub fn unconverted_stems(
+    papers: &[crate::storage::ObjectMeta],
+    markdown: &[crate::storage::ObjectMeta],
     stamped: &std::collections::HashSet<&str>,
-) -> anyhow::Result<UnconvertedStems> {
-    use anyhow::Context;
-
-    // A failed listing is an error, never "0 unconverted": an S3 outage must
-    // not read as a fully converted corpus.
-    let papers = storage
-        .list(papers_prefix)
-        .await
-        .with_context(|| format!("list {papers_prefix:?} to count unconverted stems"))?;
-    let markdown = storage
-        .list(markdown_prefix)
-        .await
-        .with_context(|| format!("list {markdown_prefix:?} to count unconverted stems"))?;
-
+) -> UnconvertedStems {
     let md_stems: std::collections::HashSet<&str> = markdown
         .iter()
         .filter_map(|o| {
@@ -645,10 +616,10 @@ pub async fn count_unconverted_stems(
         .filter(|stem| !md_stems.contains(stem))
         .collect();
 
-    Ok(UnconvertedStems {
+    UnconvertedStems {
         all: unconverted.len() as u64,
         unstamped: unconverted.iter().filter(|s| !stamped.contains(*s)).count() as u64,
-    })
+    }
 }
 
 /// A single listing-and-deserialization pass over the three prefixes that
@@ -1311,56 +1282,27 @@ pub async fn read_inbox_heartbeat(
     )))
 }
 
-/// Pipeline counts via Storage. Same source of truth as MCP today.
-///
-/// Any failed listing fails the whole call: a partial or zeroed count would
-/// render as a healthy (false-green) corpus during a storage outage. Callers
-/// turn the `Err` into [`PipelineCounts::mark_unavailable`].
+/// The files of the corpus by kind, from the listings of its sources and of its
+/// markdown and the number of catalog rows. What only the services can say is
+/// left unknown.
 #[cfg(feature = "storage")]
-pub async fn collect_pipeline_counts(
-    storage: &dyn Storage,
-    papers_prefix: &str,
-    markdown_prefix: &str,
-    catalog_prefix: &str,
-    embedded_documents: Option<u64>,
-    embedded_chunks: Option<u64>,
-    embedding_skipped: Option<u64>,
-) -> anyhow::Result<PipelineCounts> {
-    use anyhow::Context;
-
-    let papers = storage
-        .list(papers_prefix)
-        .await
-        .with_context(|| format!("list {papers_prefix:?} for pipeline counts"))?;
-    let pdfs = count_ext(&papers, "pdf");
-    let htmls = count_ext(&papers, "html");
-    let epubs = count_ext(&papers, "epub");
-    let documents = pdfs + htmls + epubs;
-    let markdown = count_ext_via(storage, markdown_prefix, "md").await?;
-    let catalog_entries = count_ext_via(storage, catalog_prefix, "yaml").await?;
-    Ok(PipelineCounts {
-        documents,
+pub fn pipeline_counts(
+    papers: &[crate::storage::ObjectMeta],
+    markdown: &[crate::storage::ObjectMeta],
+    catalog_entries: u64,
+) -> PipelineCounts {
+    let pdfs = count_ext(papers, "pdf");
+    let htmls = count_ext(papers, "html");
+    let epubs = count_ext(papers, "epub");
+    PipelineCounts {
+        documents: pdfs + htmls + epubs,
         pdfs,
         htmls,
         epubs,
-        markdown,
+        markdown: count_ext(markdown, "md"),
         catalog_entries,
-        embedded_documents,
-        embedded_chunks,
-        embedding_skipped,
-        // Computed by caller (needs the full catalog in memory).
-        failed_conversions: None,
-        // Computed by caller (extra storage.list call for a sub-prefix).
-        inbox_pending: None,
-        // Computed by caller once it knows total in_flight.
-        in_flight_conversions: None,
-        queued_conversions: None,
-        stalled_conversions: None,
-        queue_error: None,
-        pipeline_drift: 0,
-        pipeline_drift_threshold: PIPELINE_DRIFT_THRESHOLD,
-        counts_error: None,
-    })
+        ..Default::default()
+    }
 }
 
 #[cfg(all(test, feature = "catalog"))]
@@ -1412,8 +1354,9 @@ mod history_tests {
             ..Default::default()
         };
 
-        let entries = vec![("skipped".to_string(), skipped), ("real".to_string(), good)];
-        let events = build_history(&entries, 100, false);
+        let entries = [("skipped", skipped), ("real", good)];
+        let rows = entries.iter().map(|(stem, entry)| (*stem, entry));
+        let events = build_history(rows, 100, false);
 
         // Expect 6 events: 2 downloads + 2 converts + 1 embed + 1 embed_skip.
         assert_eq!(events.len(), 6, "events: {events:#?}");
@@ -1446,6 +1389,14 @@ mod history_tests {
 mod unconverted_stem_tests {
     use super::*;
     use crate::storage::LocalFsStorage;
+
+    async fn unconverted(
+        storage: &LocalFsStorage,
+        stamped: &std::collections::HashSet<&str>,
+    ) -> UnconvertedStems {
+        let (papers, markdown) = (storage.list("papers").await, storage.list("markdown").await);
+        unconverted_stems(&papers.unwrap(), &markdown.unwrap(), stamped)
+    }
 
     /// Reproduces the three accounting errors that pinned `pipeline_drift`
     /// at 71 against a threshold of 3 on the rc.350 corpus. The old metric
@@ -1495,9 +1446,7 @@ mod unconverted_stem_tests {
             .await
             .unwrap();
 
-        let n = count_unconverted_stems(&storage, "papers", "markdown", &Default::default())
-            .await
-            .unwrap();
+        let n = unconverted(&storage, &Default::default()).await;
         assert_eq!(n.all, 1, "only `dual` owes markdown");
     }
 
@@ -1531,9 +1480,7 @@ mod unconverted_stem_tests {
             .unwrap();
 
         assert_eq!(
-            count_unconverted_stems(&storage, "papers", "markdown", &Default::default())
-                .await
-                .unwrap(),
+            unconverted(&storage, &Default::default()).await,
             UnconvertedStems::default()
         );
     }
@@ -1602,9 +1549,7 @@ mod unconverted_stem_tests {
 
         let stamped = std::collections::HashSet::from(["page"]);
         assert_eq!(
-            count_unconverted_stems(&storage, "papers", "markdown", &stamped)
-                .await
-                .unwrap(),
+            unconverted(&storage, &stamped).await,
             UnconvertedStems {
                 all: 3,
                 unstamped: 2
@@ -1614,44 +1559,8 @@ mod unconverted_stem_tests {
         );
     }
 
-    /// Storage whose listings always fail, standing in for an S3 outage.
-    struct Unreachable;
-
-    #[async_trait::async_trait]
-    impl Storage for Unreachable {
-        async fn get(&self, _: &str) -> anyhow::Result<Vec<u8>> {
-            anyhow::bail!("backend unreachable")
-        }
-        async fn put(&self, _: &str, _: Vec<u8>) -> anyhow::Result<()> {
-            anyhow::bail!("backend unreachable")
-        }
-        async fn head(&self, _: &str) -> anyhow::Result<Option<crate::storage::ObjectMeta>> {
-            anyhow::bail!("backend unreachable")
-        }
-        async fn list(&self, _: &str) -> anyhow::Result<Vec<crate::storage::ObjectMeta>> {
-            anyhow::bail!("backend unreachable")
-        }
-        async fn delete(&self, _: &str) -> anyhow::Result<()> {
-            anyhow::bail!("backend unreachable")
-        }
-    }
-
-    /// RA-30: a failed listing is an error, not "0 documents, 0 drift".
     #[tokio::test]
-    async fn storage_outage_is_an_error_not_a_zero_count() {
-        let s = Unreachable;
-        let e = count_ext_via(&s, "papers", "pdf").await.unwrap_err();
-        assert!(format!("{e:#}").contains("backend unreachable"), "{e:#}");
-        count_unconverted_stems(&s, "papers", "markdown", &Default::default())
-            .await
-            .unwrap_err();
-        collect_pipeline_counts(&s, "papers", "markdown", "catalog", None, None, None)
-            .await
-            .unwrap_err();
-    }
-
-    #[tokio::test]
-    async fn collect_pipeline_counts_tallies_extensions_from_one_listing() {
+    async fn pipeline_counts_tallies_the_extensions_of_a_listing() {
         let tmp = tempfile::tempdir().unwrap();
         let storage = LocalFsStorage::new(tmp.path());
         for key in [
@@ -1661,15 +1570,14 @@ mod unconverted_stem_tests {
             "papers/dd/d.epub",
             "papers/ee/._e.pdf",
             "markdown/aa/a.md",
-            "catalog/aa/a.yaml",
-            "catalog/bb/b.yaml",
         ] {
             storage.put(key, b"x".to_vec()).await.unwrap();
         }
-        let c =
-            collect_pipeline_counts(&storage, "papers", "markdown", "catalog", None, None, None)
-                .await
-                .unwrap();
+        let c = pipeline_counts(
+            &storage.list("papers").await.unwrap(),
+            &storage.list("markdown").await.unwrap(),
+            2,
+        );
         assert_eq!(
             (c.pdfs, c.htmls, c.epubs, c.documents),
             (2, 1, 1, 4),

@@ -1842,10 +1842,11 @@ mod tests {
         // stamps, so everything it reports is something catch-up just
         // planned; drift still counts the two failures.
         let stamped_stems = stamped.keys().map(String::as_str).collect();
-        let unconverted =
-            hs_common::status::count_unconverted_stems(&s, "papers", "markdown", &stamped_stems)
-                .await
-                .unwrap();
+        let unconverted = hs_common::status::unconverted_stems(
+            &s.list("papers").await.unwrap(),
+            &s.list("markdown").await.unwrap(),
+            &stamped_stems,
+        );
         assert_eq!(unconverted.unstamped, pending.len() as u64);
         assert_eq!(unconverted.all, pending.len() as u64 + 2);
     }

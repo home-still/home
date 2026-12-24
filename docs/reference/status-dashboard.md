@@ -5,6 +5,11 @@ recent activity. In an interactive terminal it is a live dashboard (`q`, Esc or
 Ctrl+C quits); when stdout or stdin is not a terminal it prints the same data
 once as text. `--output json` and `--output ndjson` print it once as JSON.
 
+The counts and the recent activity are read at most every 30 seconds, however
+many windows are open: a reading lists `papers/`, `markdown/` and `catalog/` once
+and fetches the catalog rows that are new or changed. What the services say is
+asked anew for every page.
+
 The data comes from the MCP server's `GET /mcp/status` route (see
 [HTTP routes](mcp-tools.md#http-routes)). An agent reads the pipeline with the
 [`status`](mcp-tools.md#status) tool. `hs status` reaches the MCP server in one

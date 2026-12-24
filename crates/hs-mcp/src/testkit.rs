@@ -2,7 +2,7 @@
 //! distill server, a loopback memory server, an event bus that remembers
 //! what was published, and a synthetic OpenAlex corpus.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hs_common::event_bus::NoOpBus;
@@ -28,6 +28,8 @@ pub struct FaultyStorage {
     pub fail_head: AtomicBool,
     pub fail_get: AtomicBool,
     pub fail_list: AtomicBool,
+    gets: AtomicUsize,
+    lists: AtomicUsize,
 }
 
 impl FaultyStorage {
@@ -39,7 +41,17 @@ impl FaultyStorage {
             fail_head: AtomicBool::new(false),
             fail_get: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
+            gets: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
         })
+    }
+
+    /// How many objects were read and how many prefixes listed since the last look.
+    pub fn asked(&self) -> (usize, usize) {
+        (
+            self.gets.swap(0, Ordering::SeqCst),
+            self.lists.swap(0, Ordering::SeqCst),
+        )
     }
 
     pub fn set(flag: &AtomicBool, on: bool) {
@@ -57,6 +69,7 @@ impl FaultyStorage {
 #[async_trait::async_trait]
 impl Storage for FaultyStorage {
     async fn get(&self, key: &str) -> anyhow::Result<Vec<u8>> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
         self.outage(&self.fail_get, "get", key)?;
         self.inner.get(key).await
     }
@@ -68,6 +81,7 @@ impl Storage for FaultyStorage {
         self.inner.head(key).await
     }
     async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
         self.outage(&self.fail_list, "list", prefix)?;
         self.inner.list(prefix).await
     }
