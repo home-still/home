@@ -17,7 +17,7 @@ use std::time::Duration;
 const QUERY_MEMORY: &str = "4GB";
 /// The limit it is given for a moment when nobody asks: it lets go of all but
 /// this much.
-const MEMORY_AT_REST: &str = "64MB";
+const MEMORY_AT_REST: &str = "16MB";
 /// How long nobody has to ask for that.
 const RESTS_AFTER: Duration = Duration::from_secs(60);
 
@@ -386,11 +386,11 @@ mod tests {
 
         let first = openalex.rows(READS_ALL_OF_IT, Vec::new()).await.unwrap();
         let full = held(shared);
-        assert!(full > 50_000_000, "the query left {full} bytes in the cache");
+        assert!(full > 80_000_000, "the query left {full} bytes in the cache");
 
         rest_after(Duration::ZERO, Arc::clone(shared), 1).await;
         let rested = held(shared);
-        assert!(rested < full / 10, "{rested} of {full} bytes are still held");
+        assert!(rested <= 16_000_000, "{rested} of {full} bytes are still held");
         assert_eq!(openalex.rows(READS_ALL_OF_IT, Vec::new()).await.unwrap(), first);
     }
 
