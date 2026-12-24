@@ -18,6 +18,7 @@ use rmcp::{
     tool, tool_router, RoleServer, ServerHandler,
 };
 
+mod corpus;
 mod http_app;
 mod links;
 mod myelin;
@@ -43,6 +44,8 @@ struct HomeStillMcp {
     /// Where the `academic` store keeps its objects: what `acquire` writes
     /// to and the dashboard snapshot counts.
     academic: hs_common::stores::DocumentLayout,
+    /// The files of the `academic` store as the dashboard shows them.
+    corpus: Arc<corpus::CorpusReader>,
     /// The scribe servers `status` asks for their readiness.
     scribe_servers: Vec<String>,
     /// Every paper provider, with its rate limiters and circuit breakers,
@@ -276,6 +279,7 @@ impl HomeStillMcp {
             storage,
             events,
             academic,
+            corpus: Arc::default(),
             scribe_servers,
             providers,
             downloader,

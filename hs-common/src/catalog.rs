@@ -463,35 +463,48 @@ pub async fn list_catalog_entries_parallel(
     storage: &dyn crate::storage::Storage,
     prefix: &str,
     concurrency: usize,
-    mut on_progress: impl FnMut(usize, usize),
+    on_progress: impl FnMut(usize, usize),
 ) -> anyhow::Result<Vec<(String, crate::storage::ObjectMeta, CatalogEntry)>> {
+    let rows = catalog_rows_of(storage.list(prefix).await?);
+    fetch_catalog_rows(storage, rows, concurrency, |entry| entry, on_progress).await
+}
+
+/// The catalog rows among the listed `objects`, each with its stem.
+#[cfg(feature = "storage")]
+fn catalog_rows_of(
+    objects: Vec<crate::storage::ObjectMeta>,
+) -> Vec<(String, crate::storage::ObjectMeta)> {
+    objects
+        .into_iter()
+        .filter_map(|obj| Some((catalog_row_stem(&obj.key)?.to_string(), obj)))
+        .collect()
+}
+
+/// Read `rows`, `concurrency` at a time, and give what `keep` makes of each, in their order.
+/// The error policy is that of [`list_catalog_entries_parallel`].
+#[cfg(feature = "storage")]
+async fn fetch_catalog_rows<T>(
+    storage: &dyn crate::storage::Storage,
+    rows: Vec<(String, crate::storage::ObjectMeta)>,
+    concurrency: usize,
+    keep: impl Fn(CatalogEntry) -> T,
+    mut on_progress: impl FnMut(usize, usize),
+) -> anyhow::Result<Vec<(String, crate::storage::ObjectMeta, T)>> {
     use futures::stream::{self, StreamExt};
     use std::time::Duration;
 
-    let objects = storage.list(prefix).await?;
-    let candidates: Vec<(usize, crate::storage::ObjectMeta, String)> = objects
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, obj)| {
-            let stem = catalog_row_stem(&obj.key)?.to_string();
-            Some((idx, obj, stem))
-        })
-        .collect();
-
-    let total = candidates.len();
-    let mut slotted: Vec<Option<(String, crate::storage::ObjectMeta, CatalogEntry)>> =
+    let total = rows.len();
+    let mut slotted: Vec<Option<(String, crate::storage::ObjectMeta, T)>> =
         (0..total).map(|_| None).collect();
     let mut done: usize = 0;
 
-    let mut stream = stream::iter(candidates.into_iter().enumerate().map(
-        |(slot, (_original_idx, obj, stem))| {
-            let key = obj.key.clone();
-            async move {
-                let res = tokio::time::timeout(Duration::from_secs(10), storage.get(&key)).await;
-                (slot, obj, stem, key, res)
-            }
-        },
-    ))
+    let mut stream = stream::iter(rows.into_iter().enumerate().map(|(slot, (stem, obj))| {
+        let key = obj.key.clone();
+        async move {
+            let res = tokio::time::timeout(Duration::from_secs(10), storage.get(&key)).await;
+            (slot, obj, stem, key, res)
+        }
+    }))
     .buffer_unordered(concurrency.max(1));
 
     while let Some((slot, obj, stem, key, res)) = stream.next().await {
@@ -520,10 +533,84 @@ pub async fn list_catalog_entries_parallel(
         };
         let entry = serde_yaml_ng::from_slice::<CatalogEntry>(&bytes)
             .map_err(|e| anyhow::anyhow!("catalog YAML parse failed for {key}: {e}"))?;
-        slotted[slot] = Some((stem, obj, entry));
+        slotted[slot] = Some((stem, obj, keep(entry)));
     }
 
     Ok(slotted.into_iter().flatten().collect())
+}
+
+/// The catalog as it was last read, for a reader that comes again and again: another reading lists
+/// the rows and fetches those that are new or changed. `T` is what it keeps of a row.
+#[cfg(feature = "storage")]
+pub struct CatalogRows<T> {
+    by_key: std::collections::BTreeMap<String, CatalogRow<T>>,
+}
+
+#[cfg(feature = "storage")]
+struct CatalogRow<T> {
+    stem: String,
+    listed_as: crate::storage::ObjectMeta,
+    kept: T,
+}
+
+#[cfg(feature = "storage")]
+impl<T> Default for CatalogRows<T> {
+    fn default() -> Self {
+        Self {
+            by_key: Default::default(),
+        }
+    }
+}
+
+#[cfg(feature = "storage")]
+impl<T> CatalogRows<T> {
+    /// Bring the rows up to what stands under `prefix`; what was read stays read when it fails.
+    pub async fn read_again(
+        &mut self,
+        storage: &dyn crate::storage::Storage,
+        prefix: &str,
+        keep: impl Fn(CatalogEntry) -> T,
+    ) -> anyhow::Result<()> {
+        let listed = catalog_rows_of(storage.list(prefix).await?);
+        let standing: std::collections::HashMap<&str, &crate::storage::ObjectMeta> = listed
+            .iter()
+            .map(|(_, meta)| (meta.key.as_str(), meta))
+            .collect();
+        self.by_key
+            .retain(|key, row| standing.get(key.as_str()) == Some(&&row.listed_as));
+        let changed: Vec<_> = listed
+            .into_iter()
+            .filter(|(_, meta)| !self.by_key.contains_key(&meta.key))
+            .collect();
+        let fetched =
+            fetch_catalog_rows(storage, changed, CATALOG_FETCH_CONCURRENCY, keep, |_, _| {})
+                .await?;
+        for (stem, listed_as, kept) in fetched {
+            let key = listed_as.key.clone();
+            let row = CatalogRow {
+                stem,
+                listed_as,
+                kept,
+            };
+            self.by_key.insert(key, row);
+        }
+        Ok(())
+    }
+
+    /// Each row's stem and what was kept of it, in the order of the keys.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &T)> {
+        self.by_key
+            .values()
+            .map(|row| (row.stem.as_str(), &row.kept))
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
 }
 
 #[cfg(feature = "storage")]
@@ -1350,5 +1437,140 @@ mod list_get_failure_tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("connection reset"), "{err:#}");
+    }
+}
+
+/// `CatalogRows` reads a row once and then only when it has changed.
+#[cfg(all(test, feature = "storage"))]
+mod catalog_rows_tests {
+    use super::*;
+    use crate::storage::{LocalFsStorage, ObjectMeta, Storage};
+    use std::sync::Mutex;
+
+    /// A store that notes each row it is asked for, and refuses the one named `broken`.
+    struct Asked {
+        inner: LocalFsStorage,
+        _dir: tempfile::TempDir,
+        rows: Mutex<Vec<String>>,
+        broken: Mutex<Option<String>>,
+    }
+
+    impl Asked {
+        async fn with(stems: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Self {
+                inner: LocalFsStorage::new(dir.path()),
+                _dir: dir,
+                rows: Mutex::default(),
+                broken: Mutex::default(),
+            };
+            for stem in stems {
+                store.holds(stem, stem).await;
+            }
+            store
+        }
+
+        async fn holds(&self, stem: &str, title: &str) {
+            let entry = CatalogEntry {
+                title: Some(title.into()),
+                ..Default::default()
+            };
+            let yaml = serde_yaml_ng::to_string(&entry).unwrap();
+            self.inner
+                .put(&format!("catalog/{stem}.yaml"), yaml.into_bytes())
+                .await
+                .unwrap();
+        }
+
+        fn taken(&self) -> Vec<String> {
+            let mut rows = std::mem::take(&mut *self.rows.lock().unwrap());
+            rows.sort();
+            rows
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for Asked {
+        async fn get(&self, key: &str) -> anyhow::Result<Vec<u8>> {
+            self.rows.lock().unwrap().push(key.to_string());
+            if self.broken.lock().unwrap().as_deref() == Some(key) {
+                anyhow::bail!("simulated storage outage");
+            }
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn head(&self, key: &str) -> anyhow::Result<Option<ObjectMeta>> {
+            self.inner.head(key).await
+        }
+        async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> anyhow::Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    fn titles(rows: &CatalogRows<Option<String>>) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(stem, title)| (stem.to_string(), title.clone().unwrap()))
+            .collect()
+    }
+
+    fn named(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(stem, title)| (stem.to_string(), title.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn another_reading_fetches_the_rows_that_changed_and_forgets_those_that_are_gone() {
+        let store = Asked::with(&["a", "b", "c"]).await;
+        let mut rows = CatalogRows::default();
+        rows.read_again(&store, "catalog", |row| row.title)
+            .await
+            .unwrap();
+        assert_eq!(store.taken().len(), 3);
+
+        store.holds("b", "a longer title than before").await;
+        store.holds("d", "d").await;
+        store.delete("catalog/c.yaml").await.unwrap();
+        rows.read_again(&store, "catalog", |row| row.title)
+            .await
+            .unwrap();
+
+        assert_eq!(store.taken(), ["catalog/b.yaml", "catalog/d.yaml"]);
+        assert_eq!(
+            titles(&rows),
+            named(&[("a", "a"), ("b", "a longer title than before"), ("d", "d")])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reading_that_fails_is_an_error_and_the_next_one_fetches_what_was_missing() {
+        let store = Asked::with(&["a", "b"]).await;
+        let mut rows = CatalogRows::default();
+        rows.read_again(&store, "catalog", |row| row.title)
+            .await
+            .unwrap();
+        store.taken();
+
+        store.holds("c", "c").await;
+        *store.broken.lock().unwrap() = Some("catalog/c.yaml".into());
+        let refused = rows
+            .read_again(&store, "catalog", |row| row.title)
+            .await
+            .unwrap_err();
+        assert!(format!("{refused:#}").contains("catalog/c.yaml"));
+
+        *store.broken.lock().unwrap() = None;
+        store.taken();
+        rows.read_again(&store, "catalog", |row| row.title)
+            .await
+            .unwrap();
+        assert_eq!(store.taken(), ["catalog/c.yaml"]);
+        assert_eq!(rows.len(), 3);
     }
 }

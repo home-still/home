@@ -1,7 +1,7 @@
 //! The dashboard's snapshot: everything `hs status` draws, gathered once.
 //!
 //! It is served at `GET /mcp/status`, not as a tool: it lists the catalog
-//! and the storage, which takes seconds on a large corpus and is a
+//! and the storage (`corpus`), which takes seconds on a large corpus and is a
 //! person's dashboard, not something an agent decides by. An agent asks
 //! the `status` tool, which reads only sources that answer in constant
 //! time.
@@ -148,12 +148,9 @@ impl HomeStillMcp {
     /// draws. It describes the `academic` store's pipeline.
     pub(crate) async fn build_status_snapshot(
         &self,
-        history_limit: usize,
         include_repaired: bool,
     ) -> hs_common::status::StatusSnapshot {
-        use hs_common::status::{
-            build_history, collect_pipeline_counts, ServiceInstance, StatusSnapshot, StoreInfo,
-        };
+        use hs_common::status::{PipelineCounts, ServiceInstance, StatusSnapshot, StoreInfo};
 
         // Per-distill health fanout (also yields embedded doc/chunk counts).
         let mut distill_instances: Vec<ServiceInstance> = Vec::new();
@@ -319,95 +316,7 @@ impl HomeStillMcp {
             });
         }
 
-        // Scan the catalog once; reuse for both the pipeline failed-count
-        // and the history panel so we don't pay to deserialize every YAML twice.
-        let (catalog_triples, catalog_error) =
-            match hs_common::catalog::list_catalog_entries_parallel(
-                &*self.storage,
-                &self.academic.catalog_prefix,
-                hs_common::catalog::CATALOG_FETCH_CONCURRENCY,
-                |_, _| {},
-            )
-            .await
-            {
-                Ok(triples) => (Some(triples), None),
-                Err(e) => (None, Some(format!("listing the catalog failed: {e:#}"))),
-            };
-
-        // Count entries stamped `embedding_skip` so progress percentages
-        // can exclude intentionally-skipped docs from the denominator.
-        let embedding_skipped: Option<u64> = catalog_triples.as_ref().map(|triples| {
-            triples
-                .iter()
-                .filter(|(_, _, entry)| entry.embedding_skip.is_some())
-                .count() as u64
-        });
-
-        // Same pass — catalog rows stamped `conversion_failed`, by what a
-        // retry can do (`hs status` renders them as the Failed row).
-        let failed_conversions = catalog_triples.as_ref().map(|triples| {
-            hs_common::status::FailedConversions::tally(
-                triples
-                    .iter()
-                    .filter_map(|(_, _, entry)| entry.conversion_failed.as_ref())
-                    .map(|f| f.reason.as_str()),
-                hs_scribe::classify::stamp_kind,
-            )
-        });
-
-        // Inbox queue — files waiting in `papers/manually_downloaded/` for
-        // the next sweep tick. Filtered by the same whitelist the sweeper
-        // applies, so the dashboard number tracks what the daemon will
-        // actually relocate. A listing failure is logged with its cause and
-        // leaves the count unknown (`Inbox ···`) rather than failing the
-        // whole snapshot.
-        let inbox_prefix = format!(
-            "{}/manually_downloaded/",
-            self.academic.source_prefix.trim_end_matches('/')
-        );
-        let inbox_pending: Option<u64> = match self.storage.list(&inbox_prefix).await {
-            Ok(objs) => Some(
-                objs.iter()
-                    .filter(|o| {
-                        let fn_ = o.key.rsplit('/').next().unwrap_or("");
-                        hs_common::inbox::is_inbox_candidate_filename(fn_)
-                    })
-                    .count() as u64,
-            ),
-            Err(e) => {
-                tracing::warn!(prefix = %inbox_prefix, error = %e, "inbox listing failed; the inbox count is unknown");
-                None
-            }
-        };
-
-        // A failed listing must not read as a fully converted, empty corpus:
-        // mark the counts unavailable so `hs status` renders "unknown".
-        let mut pipeline = match collect_pipeline_counts(
-            &*self.storage,
-            &self.academic.source_prefix,
-            &self.academic.markdown_prefix,
-            &self.academic.catalog_prefix,
-            embedded_documents,
-            embedded_chunks,
-            embedding_skipped,
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                let mut p = hs_common::status::PipelineCounts {
-                    embedded_documents,
-                    embedded_chunks,
-                    embedding_skipped,
-                    ..Default::default()
-                };
-                p.mark_unavailable(&e);
-                p
-            }
-        };
-        if let Some(reason) = &catalog_error {
-            pipeline.mark_unavailable(reason);
-        }
+        let corpus = self.corpus.read(&*self.storage, &self.academic).await;
 
         // Pipeline drift: distinct source stems that haven't produced
         // markdown yet, less whatever is converting right now. Saturating
@@ -419,7 +328,7 @@ impl HomeStillMcp {
         // all. The old `documents - markdown` object arithmetic charged the
         // former as backlog and credited the latter against it, holding the
         // metric at 71 against a threshold of 3 no matter how much the
-        // pipeline converted. See `count_unconverted_stems`.
+        // pipeline converted. See `unconverted_stems`.
         //
         // By design, catalog rows stamped `conversion_failed` that still
         // sit in the live papers tree (surfaced separately as
@@ -433,31 +342,21 @@ impl HomeStillMcp {
         // pipeline catch-up` would queue, and catch-up skips them. Without
         // the catalog the stamped stems are unknown, and so is Stalled.
         let total_in_flight: u64 = scribe_instances.iter().map(|s| s.in_flight).sum();
-        let stamped: Option<std::collections::HashSet<&str>> =
-            catalog_triples.as_ref().map(|triples| {
-                triples
-                    .iter()
-                    .filter(|(_, _, entry)| entry.conversion_failed.is_some())
-                    .map(|(stem, _, _)| stem.as_str())
-                    .collect()
-            });
-        let unstamped_unconverted = match hs_common::status::count_unconverted_stems(
-            &*self.storage,
-            &self.academic.source_prefix,
-            &self.academic.markdown_prefix,
-            stamped.as_ref().unwrap_or(&Default::default()),
-        )
-        .await
-        {
-            Ok(unconverted) => {
-                pipeline.pipeline_drift = unconverted.all.saturating_sub(total_in_flight);
-                stamped.as_ref().map(|_| unconverted.unstamped)
-            }
+        // A corpus that was not read must not look like an empty one, or like
+        // one that is all converted: its counts are unknown, and why.
+        let mut pipeline = match &corpus {
+            Ok(corpus) => PipelineCounts {
+                pipeline_drift: corpus.unconverted.all.saturating_sub(total_in_flight),
+                ..corpus.counts.clone()
+            },
             Err(e) => {
-                pipeline.mark_unavailable(&e);
-                None
+                let mut unread = PipelineCounts::default();
+                unread.mark_unavailable(e);
+                unread
             }
         };
+        pipeline.embedded_documents = embedded_documents;
+        pipeline.embedded_chunks = embedded_chunks;
         // Bounded: an unreachable broker must not stall the whole snapshot.
         let depth = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -470,21 +369,15 @@ impl HomeStillMcp {
             Ok(Err(e)) => Err(format!("{e:#}")),
             Err(_) => Err("timed out asking the broker for queue depth".to_string()),
         };
-        pipeline.record_queue(unstamped_unconverted, depth);
+        let unstamped = corpus.as_ref().ok().map(|c| c.unconverted.unstamped);
+        pipeline.record_queue(unstamped, depth);
         pipeline.pipeline_drift_threshold = hs_common::status::PIPELINE_DRIFT_THRESHOLD;
-        pipeline.failed_conversions = failed_conversions;
-        pipeline.inbox_pending = inbox_pending;
         pipeline.in_flight_conversions = total_in_flight_reported(&scribe_in_flight_reports);
 
-        // History from the catalog — same source and same default filter as
-        // `catalog_recent` so the two activity feeds can never disagree.
-        let history = match catalog_triples {
-            Some(triples) => {
-                let pairs: Vec<(String, hs_common::catalog::CatalogEntry)> =
-                    triples.into_iter().map(|(s, _m, e)| (s, e)).collect();
-                build_history(&pairs, history_limit, include_repaired)
-            }
-            None => Vec::new(),
+        let history = match &corpus {
+            Ok(corpus) if include_repaired => corpus.history_with_repairs.clone(),
+            Ok(corpus) => corpus.history.clone(),
+            Err(_) => Vec::new(),
         };
 
         // Inbox-sweeper heartbeat. Populated server-side so every client
