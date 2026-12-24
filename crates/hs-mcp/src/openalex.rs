@@ -373,7 +373,8 @@ mod tests {
         OpenAlexCorpus::of(connection).unwrap()
     }
 
-    const READS_ALL_OF_IT: &str = "SELECT MAX(a)::VARCHAR AS a, MAX(b)::VARCHAR AS b FROM works";
+    const READS_ALL_OF_IT: &str =
+        "SELECT SUM(a % 1000)::VARCHAR AS a, SUM(b % 1000)::VARCHAR AS b FROM works";
 
     #[tokio::test]
     async fn at_rest_duckdb_gives_its_memory_back_and_answers_as_before() {
