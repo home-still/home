@@ -34,11 +34,13 @@ pub struct DistillServerConfig {
     pub chunk_overlap: usize,
     pub llm_metadata: bool,
     pub metadata_model: String,
-    /// Ollama base URL, including the port (`http://host:11434`). Ollama
-    /// runs the embedding model behind myelin, so the server asks it where
-    /// that model is resident (it must be on the GPU) and, when
-    /// `llm_metadata` is true, also calls it for metadata. An unparseable
-    /// URL is a startup error.
+    /// OpenAI-compatible endpoint that makes myelin's vectors, up to `/v1`:
+    /// the same URL myelin has. The server asks it for one embedding at
+    /// startup and before every index, to prove that it reads a long chunk
+    /// whole and on the GPU.
+    pub embed_url: String,
+    /// Ollama base URL, including the port (`http://host:11434`), called
+    /// for metadata when `llm_metadata` is true.
     pub ollama_url: String,
     /// Upper bound on one call to Ollama, seconds. A stalled Ollama fails
     /// that request instead of hanging it.
@@ -106,6 +108,7 @@ impl Default for DistillServerConfig {
             chunk_overlap: 100,
             llm_metadata: false,
             metadata_model: "llama3.2:latest".into(),
+            embed_url: "http://localhost:11434/v1".into(),
             ollama_url: "http://localhost:11434".into(),
             ollama_timeout_secs: 120,
         }
@@ -159,8 +162,7 @@ impl DistillServerConfig {
             )));
         }
 
-        // Ollama is always used: it runs the embedding model, and the server
-        // checks that the model is on the GPU.
+        crate::embedder::parse_embed_url(&self.embed_url)?;
         crate::metadata::parse_ollama_url(&self.ollama_url)?;
         if self.ollama_timeout_secs == 0 {
             return Err(DistillError::Config(
@@ -376,9 +378,10 @@ mod tests {
     }
 
     #[test]
-    fn ollama_is_always_validated_and_the_metadata_model_only_when_enabled() {
-        // Ollama runs the embedding model: its URL and timeout matter even
-        // when metadata extraction is off.
+    fn the_urls_are_always_validated_and_the_metadata_model_only_when_enabled() {
+        let mut c = cfg();
+        c.embed_url = "http://localhost:11434".into();
+        config_error(&c);
         let mut c = cfg();
         c.ollama_url = "http://localhost:notaport".into();
         config_error(&c);
