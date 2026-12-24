@@ -968,7 +968,7 @@ async fn stop_requested(stop: &mut tokio::sync::watch::Receiver<bool>) {
 }
 
 /// Pull-consume the subjects of `specs` from JetStream and dispatch each
-/// event to `handler`. The consumers are durable, so messages survive
+/// event, with its subject, to `handler`. The consumers are durable, so messages survive
 /// subscriber restarts — unlike the core NATS queue-subscribe that preceded
 /// it, which lost in-flight work on watcher restart (rc.278 post-mortem:
 /// ~2,156 papers silently dropped).
@@ -1022,7 +1022,7 @@ pub async fn run_subscriber<P, F, Fut>(
 ) -> Result<()>
 where
     P: serde::de::DeserializeOwned + Keyed + Send + 'static,
-    F: Fn(P) -> Fut + Send + Sync + 'static,
+    F: Fn(P, &'static str) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<(), HandlerError>> + Send + 'static,
 {
     let progress = hs_common::event_bus::progress_interval(ack_wait);
@@ -1132,7 +1132,7 @@ where
             let result = match hs_common::event_bus::with_progress_heartbeat(
                 &event,
                 progress,
-                hs_common::panic_guard::catch_panic(async move { handler(parsed).await }),
+                hs_common::panic_guard::catch_panic(async move { handler(parsed, subject).await }),
             )
             .await
             {
@@ -1839,7 +1839,7 @@ pub(crate) mod tests {
             Duration::from_secs(30),
             ACK_WAIT,
             never_stopped(),
-            move |e: IngestedEvent| {
+            move |e: IngestedEvent, _| {
                 let seen = seen_in.clone();
                 async move {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2011,7 +2011,7 @@ pub(crate) mod tests {
             Duration::from_secs(30),
             ACK_WAIT,
             never_stopped(),
-            move |_event: IngestedEvent| {
+            move |_event: IngestedEvent, _| {
                 let url = url.clone();
                 let handled = handled_in.clone();
                 async move {
@@ -2058,7 +2058,7 @@ pub(crate) mod tests {
             Duration::from_secs(5),
             ACK_WAIT,
             never_stopped(),
-            move |_e: IngestedEvent| {
+            move |_e: IngestedEvent, _| {
                 let handled = handled_in.clone();
                 async move {
                     handled.fetch_add(1, Ordering::SeqCst);
@@ -2138,7 +2138,7 @@ pub(crate) mod tests {
             Duration::from_secs(5),
             ACK_WAIT,
             stopped,
-            move |event: IngestedEvent| {
+            move |event: IngestedEvent, _| {
                 let (starts, mut may_finish) = (starts.clone(), may_finish.clone());
                 async move {
                     starts.send(event.key).unwrap();
@@ -2204,7 +2204,7 @@ pub(crate) mod tests {
             Duration::from_secs(30),
             ACK_WAIT,
             never_stopped(),
-            move |e: IngestedEvent| {
+            move |e: IngestedEvent, _| {
                 let seen = seen_in.clone();
                 async move {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2242,7 +2242,7 @@ pub(crate) mod tests {
             Duration::from_secs(30),
             ACK_WAIT,
             never_stopped(),
-            move |e: IngestedEvent| {
+            move |e: IngestedEvent, _| {
                 let seen = seen_in.clone();
                 async move {
                     if e.key == "poison.pdf" {
@@ -2284,7 +2284,7 @@ pub(crate) mod tests {
             Duration::from_millis(300),
             ACK_WAIT,
             never_stopped(),
-            move |e: IngestedEvent| async move {
+            move |e: IngestedEvent, _| async move {
                 if e.key == "stuck.pdf" {
                     std::future::pending::<()>().await;
                 }
@@ -2328,7 +2328,7 @@ pub(crate) mod tests {
             Duration::from_secs(30),
             Duration::from_millis(150),
             never_stopped(),
-            move |e: IngestedEvent| async move {
+            move |e: IngestedEvent, _| async move {
                 if e.key == "slow.pdf" {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 }
@@ -2369,7 +2369,7 @@ pub(crate) mod tests {
             Duration::from_secs(30),
             ACK_WAIT,
             stopped,
-            move |_e: IngestedEvent| {
+            move |_e: IngestedEvent, _| {
                 let started = started_in.clone();
                 async move {
                     started.notify_one();
@@ -2396,7 +2396,7 @@ pub(crate) mod tests {
         let healthy = Arc::new(FakeBus::default());
         healthy.stay_open.store(true, Ordering::SeqCst);
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let handle = |_e: IngestedEvent| async { Ok(()) };
+        let handle = |_e: IngestedEvent, _| async { Ok(()) };
         let both = run_side_by_side(
             stop,
             run_subscriber(
