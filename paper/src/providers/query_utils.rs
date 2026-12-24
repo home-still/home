@@ -1,8 +1,8 @@
 //! What a caller typed, as the providers' query languages read it.
 //!
 //! A query is either plain words, or an expression: one with an operator
-//! between its terms or a `"quoted phrase"` in it. An expression goes to a
-//! provider as it is written. Plain words ask for the papers that hold every
+//! between its terms, a `"quoted phrase"`, a `field:value` or a `wildcard*`
+//! in it. An expression goes to a provider as it is written. Plain words ask for the papers that hold every
 //! one of them, wherever they stand ([`every_word`]). Sent as one phrase, as
 //! they once were, a topic is in hardly any paper: arXiv listed nothing for
 //! 24 topics out of 24 and Europe PMC for 23 (2026-12-23). Asking for any of
@@ -34,17 +34,44 @@ const OF_A_QUESTION: [&str; 22] = [
 
 /// Whether `query` is plain words and not an expression.
 pub fn is_plain(query: &str) -> bool {
-    !query.contains('"')
+    !query.contains(['"', '*'])
         && !query
             .split_whitespace()
-            .any(|word| OPERATORS.contains(&word))
+            .any(|word| OPERATORS.contains(&word) || names_a_field(word))
+}
+
+/// Whether a word asks one field for a value, as `AUTH:Smith` does. `BERT:`
+/// at the end of a title's first half does not, nor does `3:1`.
+fn names_a_field(word: &str) -> bool {
+    word.trim_start_matches(['(', '+', '-'])
+        .split_once(':')
+        .is_some_and(|(field, value)| {
+            !field.is_empty()
+                && !value.is_empty()
+                && field.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+        })
+}
+
+/// Whether `c` parts one word from the next, as a space and punctuation do.
+/// What is neither belongs to its word: an accent or a vowel sign that is a
+/// character of its own, the joiner inside a Hindi or a Persian word.
+fn parts_words(c: char) -> bool {
+    match c {
+        '-' | '\'' | '’' | '.' | '_' | '\u{200c}' | '\u{200d}' => false,
+        '\0'..='\u{bf}'
+        | '×'
+        | '÷'
+        | '\u{2000}'..='\u{2bff}'
+        | '\u{3000}'..='\u{303f}'
+        | '\u{ff00}'..='\u{ff20}' => !c.is_alphanumeric(),
+        _ => c.is_whitespace(),
+    }
 }
 
 /// The words of `text`. Whatever a query language would read as syntax (a
 /// bracket, a colon, a wildcard, a slash) only parts one from the next.
 fn words(text: &str) -> Vec<&str> {
-    let inside_a_word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '\'' | '’' | '.' | '_');
-    text.split(|c: char| !inside_a_word(c))
+    text.split(parts_words)
         .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
         .filter(|word| !word.is_empty())
         .collect()
@@ -109,6 +136,8 @@ mod tests {
             "autistic female",
             "sleep and memory",
             "cats or dogs",
+            "BERT: pre-training of deep transformers",
+            "a ratio of 3:1",
         ] {
             assert!(is_plain(plain), "{plain}");
         }
@@ -119,6 +148,9 @@ mod tests {
             "transformer ANDNOT vision",
             "\"autistic female\"",
             "\"deep learning\" attention",
+            "PMCID:PMC7096777",
+            "(AUTH:Smith) sleep",
+            "autis* therapy",
         ] {
             assert!(!is_plain(expression), "{expression}");
         }
@@ -161,6 +193,10 @@ mod tests {
             words("Alzheimer's TNF-α GPT-4.1."),
             ["Alzheimer's", "TNF-α", "GPT-4.1"]
         );
+        // An accent, a vowel sign and a joiner that are characters of their own.
+        assert_eq!(words("Mu\u{308}ller, 2×3"), ["Mu\u{308}ller", "2", "3"]);
+        assert_eq!(words("प्रकाश संश्लेषण"), ["प्रकाश", "संश्लेषण"]);
+        assert_eq!(words("光合作用、植物"), ["光合作用", "植物"]);
     }
 
     #[test]

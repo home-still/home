@@ -24,6 +24,10 @@ Changes that need action when upgrading. Binaries and full notes: GitHub Release
   and what is announced there waits for one that does. `hs status` and the
   `status` tool say the queue's depth is unknown until a new watcher has
   started once.
+- **Watchers take one event at a time.** They used to hold as many as
+  `events.nats.max_ack_pending` for which they had no slot yet: no other
+  watcher could take those, a crash hid them until `ack_wait` was over, and
+  the `status` tool counted them as in progress.
 
 ## v0.1.0
 

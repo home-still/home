@@ -1,9 +1,12 @@
+use std::convert::Infallible;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Result;
+use futures_util::stream::Peekable;
 use futures_util::StreamExt;
 use hs_common::event_bus::{ConsumerSpec, EventBus};
 use hs_common::storage::Storage;
@@ -900,7 +903,21 @@ const UNSTARTED_NAK_BUDGET: Duration = Duration::from_secs(5);
 /// One subject's events, as a subscriber reads them.
 struct Line {
     subject: &'static str,
-    events: hs_common::event_bus::EventStream,
+    events: Peekable<hs_common::event_bus::EventStream>,
+}
+
+/// Listen to every line, taking no event, for as long as this is awaited. A
+/// line that was empty when it was last asked must not be left alone while
+/// the slots are busy: the broker's heartbeats then go unread, and half a
+/// minute of that is a delivery error.
+async fn listen(lines: &mut [Line]) -> Infallible {
+    std::future::poll_fn(|cx| {
+        for line in lines.iter_mut() {
+            let _ = Pin::new(&mut line.events).poll_peek(cx);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// The next event of the first of `lines` that has one, and that line's
@@ -1031,7 +1048,7 @@ where
     for spec in specs {
         lines.push(Line {
             subject: spec.subject,
-            events: bus.consume(spec).await?,
+            events: bus.consume(spec).await?.peekable(),
         });
         tracing::info!(
             concurrency,
@@ -1077,6 +1094,7 @@ where
             permit = sem.clone().acquire_owned() => {
                 permit.map_err(|_| anyhow::anyhow!("scribe worker semaphore closed"))?
             }
+            never = listen(&mut lines) => match never {},
         };
         let (subject, next) = tokio::select! {
             biased;
@@ -2087,7 +2105,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// A bus whose events come while the subscriber runs.
+    /// How long a line of [`LiveBus`] that was found empty may be left alone,
+    /// and how often its broker gives a sign of life: the 30 s and 15 s of
+    /// the NATS client, shortened.
+    const PATIENCE: Duration = Duration::from_millis(200);
+    const HEARTBEAT: Duration = Duration::from_millis(50);
+
+    /// A bus whose events come while the subscriber runs, and whose lines end
+    /// as those of the NATS client do when nobody listens to them.
     #[derive(Default)]
     struct LiveBus(Mutex<Vec<(&'static str, tokio::sync::mpsc::UnboundedReceiver<Event>)>>);
 
@@ -2111,8 +2136,21 @@ pub(crate) mod tests {
                 .position(|(subject, _)| *subject == spec.subject)
                 .expect("the test opened this line");
             let (_, mut events) = lines.swap_remove(at);
+            let mut heartbeat = tokio::time::interval(HEARTBEAT);
+            let mut silence = None;
             Ok(Box::pin(futures_util::stream::poll_fn(move |cx| {
-                events.poll_recv(cx).map(|event| event.map(Ok))
+                let waited = silence.get_or_insert_with(|| Box::pin(tokio::time::sleep(PATIENCE)));
+                if waited.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(Err(anyhow::anyhow!("missed idle heartbeat"))));
+                }
+                if let Poll::Ready(event) = events.poll_recv(cx) {
+                    silence = None;
+                    return Poll::Ready(event.map(Ok));
+                }
+                while heartbeat.poll_tick(cx).is_ready() {
+                    silence = None;
+                }
+                Poll::Pending
             })))
         }
     }
@@ -2148,10 +2186,10 @@ pub(crate) mod tests {
             },
         ));
 
-        // The one slot is taken when somebody asks for a paper, and two
-        // others came before it.
+        // The one slot is taken, for longer than a line may be left alone,
+        // when somebody asks for a paper. Two others came before it.
         assert_eq!(started.recv().await.unwrap(), "first.pdf");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(3 * PATIENCE).await;
         asked.send(paper("papers.asked", "asked.pdf")).unwrap();
         finish.send_replace(true);
 
@@ -2162,6 +2200,68 @@ pub(crate) mod tests {
         assert_eq!(order, ["asked.pdf", "second.pdf", "third.pdf"]);
         stop.send_replace(true);
         run.await.unwrap().unwrap();
+    }
+
+    /// The same with a broker and its real heartbeats. HS_NATS_URL names one
+    /// that holds nothing (`nats-server -js`).
+    #[tokio::test]
+    async fn on_a_broker_a_long_conversion_ends_no_line_and_the_paper_waited_for_is_next() {
+        use hs_common::event_bus::nats::{NatsBus, NatsConfig};
+        let Ok(url) = std::env::var("HS_NATS_URL") else {
+            eprintln!("skipping: set HS_NATS_URL to run");
+            return;
+        };
+        let config = NatsConfig {
+            url,
+            ..NatsConfig::default()
+        };
+        let bus = Arc::new(NatsBus::connect(config).await.unwrap());
+        for key in ["first.pdf", "second.pdf", "third.pdf"] {
+            let payload = format!(r#"{{"key":"{key}"}}"#);
+            bus.publish("papers.ingested", payload.as_bytes())
+                .await
+                .unwrap();
+        }
+        let (starts, mut started) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (finish, may_finish) = tokio::sync::watch::channel(false);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(run_subscriber(
+            &[&specs::PAPERS_ASKED, &specs::PAPERS_INGESTED],
+            bus.clone(),
+            1,
+            Duration::from_secs(5),
+            ACK_WAIT,
+            stopped,
+            move |event: IngestedEvent, _| {
+                let (starts, mut may_finish) = (starts.clone(), may_finish.clone());
+                async move {
+                    starts.send(event.key).unwrap();
+                    may_finish.wait_for(|finish| *finish).await.unwrap();
+                    Ok(())
+                }
+            },
+        ));
+
+        assert_eq!(started.recv().await.unwrap(), "first.pdf");
+        tokio::time::sleep(Duration::from_secs(75)).await;
+        bus.publish("papers.asked", br#"{"key":"asked.pdf"}"#)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        finish.send_replace(true);
+
+        let mut order = Vec::new();
+        for _ in 0..3 {
+            order.push(started.recv().await.unwrap());
+        }
+        assert_eq!(order, ["asked.pdf", "second.pdf", "third.pdf"]);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.send_replace(true);
+        run.await.unwrap().unwrap();
+        for spec in [&specs::PAPERS_ASKED, &specs::PAPERS_INGESTED] {
+            let depth = bus.queue_depth(spec).await.unwrap();
+            assert_eq!(depth.outstanding(), 0, "{}", spec.subject);
+        }
     }
 
     #[tokio::test]

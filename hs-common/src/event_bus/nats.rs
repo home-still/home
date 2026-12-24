@@ -603,6 +603,12 @@ fn immutable_stream_drift_error(stream: &str, drift: &[&Drift]) -> anyhow::Error
     )
 }
 
+/// How long a request for an event waits at the broker before the next one
+/// is made, and how often the broker says meanwhile that it is still there.
+/// Twice that without a word is a delivery error.
+const PULL_EXPIRES: Duration = Duration::from_secs(30);
+const PULL_HEARTBEAT: Duration = Duration::from_secs(15);
+
 /// Turn the broker's message stream into an [`EventStream`] in which a
 /// delivery error is an `Err` item, and the last one: the stream ends right
 /// after it.
@@ -663,7 +669,14 @@ impl EventBus for NatsBus {
 
     async fn consume(&self, spec: &ConsumerSpec) -> anyhow::Result<EventStream> {
         let consumer = self.ensure_consumer(spec).await?;
+        // One event at a time. Those a subscriber holds and has no slot for
+        // nobody else gets, and after a crash nobody sees them until
+        // `ack_wait` is over (the client library's own default is 200).
         let messages = consumer
+            .stream()
+            .max_messages_per_batch(1)
+            .expires(PULL_EXPIRES)
+            .heartbeat(PULL_HEARTBEAT)
             .messages()
             .await
             .map_err(|e| anyhow::anyhow!("consumer.messages(): {e}"))?;

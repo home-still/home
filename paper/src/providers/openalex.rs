@@ -180,16 +180,24 @@ impl OpenAlexProvider {
     }
 
     /// Take note of the allowance an answer tells of, and refuse what is no
-    /// answer. A 429 of a search the allowance no longer pays for is not one
-    /// for asking too fast: only the next day helps.
+    /// answer.
     fn checked(&self, response: &reqwest::Response) -> Result<(), PaperError> {
         if let Some(told) = Allowance::of(response.headers()) {
             *self.allowance.lock() = Some(told);
-            if response.status() == StatusCode::TOO_MANY_REQUESTS && told.is_used_up() {
-                return Err(Self::spent(told, false));
-            }
         }
         check_response(response, "openalex")
+    }
+
+    /// The same for a search. A 429 of one the allowance no longer pays for
+    /// is not for asking too fast: only the next day helps.
+    fn checked_search(&self, response: &reqwest::Response) -> Result<(), PaperError> {
+        let checked = self.checked(response);
+        match self.allowance().filter(Allowance::is_used_up) {
+            Some(known) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+                Err(Self::spent(known, false))
+            }
+            _ => checked,
+        }
     }
 
     fn work_to_paper(&self, work: Work) -> Paper {
@@ -392,7 +400,7 @@ impl PaperProvider for OpenAlexProvider {
         }
         let response = self.client.get(&url).send().await?;
 
-        self.checked(&response)?;
+        self.checked_search(&response)?;
 
         let body: OpenAlexResponse =
             crate::providers::response::parse_json_or_log(response, "openalex").await?;

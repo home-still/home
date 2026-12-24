@@ -401,6 +401,9 @@ mod tests {
                             "results": [{"id": "W1", "display_name": "A paper on honey bees"}]
                         }),
                     ),
+                    (false, _) if request.url.path().ends_with("too-fast") => {
+                        (429, serde_json::json!({}))
+                    }
                     (false, _) => (200, serde_json::json!({"id": "W1", "display_name": "One"})),
                 };
                 ResponseTemplate::new(status)
@@ -528,6 +531,11 @@ mod tests {
         // A lookup by DOI costs nothing and goes on.
         let one = set.provider(&ProviderArg::OpenAlex);
         assert!(one.get_by_doi("10.1234/one").await.unwrap().is_some());
+        // One that is refused was asked too fast, whatever is left of the day.
+        assert!(matches!(
+            one.get_by_doi("10.1234/too-fast").await,
+            Err(PaperError::RateLimited { .. })
+        ));
 
         left.store(10_000, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(2100)).await;
