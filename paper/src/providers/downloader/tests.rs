@@ -1163,6 +1163,70 @@ async fn pmc_sends_no_email_when_none_is_configured_and_never_an_invented_one() 
     assert!(!idconv.contains("example"), "{idconv}");
 }
 
+/// A server on which 10.1234/abc is PMC77, and PMC holds these files of it.
+async fn pmc_holding(files: &'static [&'static str]) -> FakeServer {
+    FakeServer::start(move |path| match path {
+        p if p.starts_with("/idconv/") => Route::Body {
+            content_type: "application/json",
+            body: br#"{"records":[{"pmcid":"PMC77"}]}"#.to_vec(),
+        },
+        "/pmc?list-type=2&prefix=PMC77." => Route::Body {
+            content_type: "application/xml",
+            body: format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{}</ListBucketResult>"#,
+                files
+                    .iter()
+                    .map(|key| format!("<Contents><Key>{key}</Key><Size>9</Size></Contents>"))
+                    .collect::<String>()
+            )
+            .into_bytes(),
+        },
+        "/pmc/PMC77.10/PMC77.10.pdf" => pdf_route(7000),
+        _ => Route::Status(404),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_paper_in_pubmed_central_comes_in_its_newest_version_from_where_programs_may_fetch() {
+    let server = pmc_holding(&[
+        "PMC77.1/PMC77.1.pdf",
+        "PMC77.10/PMC77.10.pdf",
+        "PMC77.10/figure.pdf",
+        "PMC77.11/PMC77.11.xml",
+        "PMC77.2/PMC77.2.pdf",
+        "PMC77.12/../admin.pdf",
+    ])
+    .await;
+    let rig = Rig::new(&server, &config(1_000_000), vec![]);
+
+    let result = rig.dl.download_by_doi("10.1234/abc").await.unwrap();
+
+    assert_eq!(result.size_bytes, 7000);
+    let fetched: Vec<String> = server
+        .hits()
+        .into_iter()
+        .filter(|hit| hit.starts_with("/pmc/"))
+        .collect();
+    assert_eq!(fetched, ["/pmc/PMC77.10/PMC77.10.pdf"]);
+}
+
+#[tokio::test]
+async fn an_article_pubmed_central_gives_no_pdf_of_is_no_copy_and_no_failure() {
+    let server = pmc_holding(&["PMC77.1/PMC77.1.xml", "PMC77.1/PMC77.1.txt"]).await;
+    let rig = Rig::new(&server, &config(1_000_000), vec![]);
+
+    let err = rig.dl.download_by_doi("10.1234/abc").await.unwrap_err();
+
+    let PaperError::NoSourceYielded { sources, .. } = &err else {
+        panic!("{err}");
+    };
+    let pmc = sources.iter().find(|s| s.source == "pmc").unwrap();
+    assert_eq!(pmc.kind, OutcomeKind::NoCopy);
+    assert!(pmc.detail.contains("PMC77"), "{}", pmc.detail);
+}
+
 #[tokio::test]
 async fn a_hostile_pmcid_in_the_response_is_not_followed() {
     let server = FakeServer::start(|path| {

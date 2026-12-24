@@ -420,15 +420,24 @@ mod tests {
     fn set_asking_openalex_at(server: &MockServer) -> ProviderSet {
         let mut config = Config::default();
         let p = &mut config.providers;
-        for base_url in [
-            &mut p.arxiv.base_url,
-            &mut p.semantic_scholar.base_url,
-            &mut p.europe_pmc.base_url,
-            &mut p.crossref.base_url,
+        for (base_url, interval_ms) in [
+            (&mut p.arxiv.base_url, &mut p.arxiv.rate_limit_interval_ms),
+            (
+                &mut p.semantic_scholar.base_url,
+                &mut p.semantic_scholar.rate_limit_interval_ms,
+            ),
+            (
+                &mut p.europe_pmc.base_url,
+                &mut p.europe_pmc.rate_limit_interval_ms,
+            ),
+            (
+                &mut p.crossref.base_url,
+                &mut p.crossref.rate_limit_interval_ms,
+            ),
         ] {
             *base_url = format!("{}/down", server.uri());
+            *interval_ms = 1;
         }
-        p.semantic_scholar.max_retry_after_secs = 1;
         p.openalex.base_url = format!("{}/openalex", server.uri());
         p.openalex.rate_limit_interval_ms = 1;
         config.resilience.retry_max_attempts = 0;

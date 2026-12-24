@@ -10,6 +10,9 @@ Changes that need action when upgrading. Binaries and full notes: GitHub Release
   phrase and found nothing for most topics. Put the words in double quotes to
   ask for the phrase. A date filter behind an `OR` binds the whole query at
   Europe PMC now, not just its last word.
+- **PubMed Central's papers come again.** PMC's article pages answer a program
+  with a page for browsers, so no paper came from there; they are fetched
+  from its cloud service for programs now.
 - **OpenAlex's day.** New key `paper.providers.openalex.kept_for_people_percent`
   (default 20): the share of OpenAlex's daily allowance left for searches a
   person waits for. A program that asks for somebody passes `somebody_waits`

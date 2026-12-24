@@ -96,7 +96,8 @@ order and stops at the first that yields one:
 1. arXiv, for arXiv DOIs (`10.48550/arXiv.…`).
 2. MDPI, for DOIs starting `10.3390/` (all MDPI journals are open access).
 3. Unpaywall, when `paper.download.unpaywall_email` is set.
-4. PubMed Central.
+4. PubMed Central: the newest version its cloud service for programs
+   (`pmc-oa-opendata`) has a PDF of.
 5. The providers' own links: Semantic Scholar, Europe PMC, CORE (with a key),
    OpenAlex, CrossRef.
 
