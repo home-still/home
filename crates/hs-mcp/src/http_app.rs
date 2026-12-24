@@ -37,9 +37,6 @@ pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// route claims; this is the one clients are given.
 const MCP_PATH: &str = "/mcp";
 
-/// How many of the latest pipeline events the dashboard snapshot carries.
-const STATUS_HISTORY_LIMIT: usize = 20;
-
 /// The query of the dashboard snapshot.
 #[derive(Debug, Default, serde::Deserialize)]
 struct StatusQuery {
@@ -56,11 +53,7 @@ async fn status_snapshot(
     State(server): State<HomeStillMcp>,
     Query(query): Query<StatusQuery>,
 ) -> Json<hs_common::status::StatusSnapshot> {
-    Json(
-        server
-            .build_status_snapshot(STATUS_HISTORY_LIMIT, query.include_repaired)
-            .await,
-    )
+    Json(server.build_status_snapshot(query.include_repaired).await)
 }
 
 /// Build the HTTP app for `server`. Every request, whatever its path or

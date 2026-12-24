@@ -126,7 +126,7 @@ pub enum MigrateAction {
     Sharding,
     /// Relocate sharded files written to the bucket root back under
     /// `papers/` (rc.297 pre-fix artifacts from `paper_download`). Invisible
-    /// to `hs status` until moved because `collect_pipeline_counts` only
+    /// to `hs status` until moved because `pipeline_counts` only
     /// walks the `papers/` prefix.
     MoveRootOrphans {
         /// Preview moves without writing anything
