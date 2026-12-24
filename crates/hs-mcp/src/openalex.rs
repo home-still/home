@@ -187,7 +187,9 @@ impl OpenAlexCorpus {
 
     /// The corpus behind an open connection.
     pub(crate) fn of(connection: duckdb::Connection) -> duckdb::Result<Self> {
-        Ok(Self::Ready(Arc::new(Mutex::new(OpenCorpus::new(connection)?))))
+        Ok(Self::Ready(Arc::new(Mutex::new(OpenCorpus::new(
+            connection,
+        )?))))
     }
 
     /// A private read-only handle for one request. The shared connection is
@@ -202,10 +204,9 @@ impl OpenAlexCorpus {
         let mut corpus = shared.lock().map_err(|_| {
             "the OpenAlex database handle is poisoned by an earlier panic".to_string()
         })?;
-        let connection = corpus
-            .connection
-            .try_clone()
-            .map_err(|e| format!("opening a request handle on the OpenAlex database failed: {e}"))?;
+        let connection = corpus.connection.try_clone().map_err(|e| {
+            format!("opening a request handle on the OpenAlex database failed: {e}")
+        })?;
         corpus.begun += 1;
         corpus.running += 1;
         Ok(RequestHandle {
@@ -386,12 +387,21 @@ mod tests {
 
         let first = openalex.rows(READS_ALL_OF_IT, Vec::new()).await.unwrap();
         let full = held(shared);
-        assert!(full > 80_000_000, "the query left {full} bytes in the cache");
+        assert!(
+            full > 80_000_000,
+            "the query left {full} bytes in the cache"
+        );
 
         rest_after(Duration::ZERO, Arc::clone(shared), 1).await;
         let rested = held(shared);
-        assert!(rested <= 16_000_000, "{rested} of {full} bytes are still held");
-        assert_eq!(openalex.rows(READS_ALL_OF_IT, Vec::new()).await.unwrap(), first);
+        assert!(
+            rested <= 16_000_000,
+            "{rested} of {full} bytes are still held"
+        );
+        assert_eq!(
+            openalex.rows(READS_ALL_OF_IT, Vec::new()).await.unwrap(),
+            first
+        );
     }
 
     #[tokio::test]
@@ -410,6 +420,10 @@ mod tests {
         drop(running);
 
         rest_after(Duration::ZERO, Arc::clone(shared), 1).await;
-        assert_eq!(held(shared), full, "another query had begun after the first");
+        assert_eq!(
+            held(shared),
+            full,
+            "another query had begun after the first"
+        );
     }
 }
