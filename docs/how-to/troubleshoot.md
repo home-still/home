@@ -21,18 +21,21 @@ ends with one of:
 
 - `myelin is not usable at <url>: …` from the distill server;
 - `myelin at <url> refused the store registry: …` from the distill server;
-- `cannot verify where bge-m3-8k:latest runs: …` from the distill server;
-- `ollama runs bge-m3-8k:latest on `cpu`, not fully on the GPU. …` from the
-  distill server (the device can also be `partial`);
-- `bge-m3-8k:latest cannot embed a long chunk: …` from the distill server;
+- `bge-m3-8k:latest at <url> cannot be indexed with: …` from the distill
+  server;
+- `bge-m3-8k:latest at <url> reads as slowly as a CPU. …` from the distill
+  server;
 - `the execution provider could not be registered` from the scribe server;
 - `libpdfium could not be loaded (searched …)` from the scribe server;
 - an error that names `HS_BACKEND_TOKEN`.
 
 **Cause.** The distill server does no embedding itself. It writes to a myelin
-server, which asks Ollama for `bge-m3-8k:latest` vectors, and it refuses to start,
-and reports itself not ready, unless Ollama holds that model entirely on the
-GPU. It never accepts the CPU. The scribe server runs its layout and table
+server, which asks an OpenAI-compatible endpoint for `bge-m3-8k:latest` vectors:
+an Ollama, or a `llama-server --embedding`. The distill server asks the same
+endpoint (`distill_server.embed_url`) for one long embedding, and refuses to
+start, and reports itself not ready, unless it is read to its end and within a
+second. A GPU takes a tenth of a second, a CPU two and more. It never accepts the
+CPU. The scribe server runs its layout and table
 models on CUDA on Linux and does not fall back either. The usual reasons:
 
 1. **myelin does not answer.** The distill server connects to
@@ -40,15 +43,15 @@ models on CUDA on Linux and does not fall back either. The usual reasons:
    listens. The service is stopped, listens on another address, or is the
    agent surface (port 7463), which refuses the writes the distill server
    needs. `myelin-mcp` has no `/health` route; its own service log says why it
-   is down, for example that its Qdrant or Ollama is not reachable.
-2. **Ollama cannot be reached or has no `bge-m3-8k`.** The distill server asks
-   `distill_server.ollama_url` where the model is loaded, and loads it with one
-   embedding request when it is not. An unreachable Ollama, or one that does not
-   have the model, stops the start. So does a `bge-m3-8k` that was made
-   without `num_batch 8192`: the server sends one long input at start-up and
-   stops when Ollama reads only part of it.
-3. **Ollama holds the model on the CPU, or split between CPU and GPU.** The
-   card is full (another program holds its memory) or Ollama's CUDA is broken.
+   is down, for example that its Qdrant or its embedder is not reachable.
+2. **The embedder cannot be reached or has no `bge-m3-8k`.** An unreachable
+   `distill_server.embed_url`, or an Ollama that does not have the model, stops
+   the start. So does a model whose batch is shorter than its context (an Ollama
+   model made without `num_batch 8192`, a llama-server without `-b 8192 -ub
+   8192`): the answer to the long probe says that only part of it was read.
+3. **The embedder runs on the CPU, or split between CPU and GPU.** The card is
+   full (another program holds its memory) or its CUDA is broken. The server
+   knows it by the time the probe takes.
 4. **libpdfium is missing.** The scribe server binds it from `~/.local/lib`,
    `~/.home-still/dyld-libs` or the system library path, and stops when it
    cannot.
@@ -61,17 +64,18 @@ models on CUDA on Linux and does not fall back either. The usual reasons:
 
 **Fix.**
 
-1. Check where Ollama holds the embedding model, and what holds the GPU:
+1. Check where the embedder has its model, and what holds the GPU:
 
    ```sh
-   ollama ps
    nvidia-smi --query-compute-apps=pid,used_gpu_memory,process_name --format=csv
+   ollama ps   # when the embedder is an Ollama
    ```
 
-   `ollama ps` must list `bge-m3-8k:latest` with `100% GPU`. When it says `CPU`
-   or a split, stop or move the program that holds the card's memory, or fix
-   Ollama's CUDA, then unload the model (`ollama stop bge-m3-8k:latest`) so the
-   next request loads it again. When the model is missing, or the log says it
+   The embedder's process must hold the model's memory on the card, and `ollama
+   ps` list `bge-m3-8k:latest` with `100% GPU`. When it says `CPU` or a split,
+   stop or move the program that holds the card's memory, or fix its CUDA, then
+   unload the model (`ollama stop bge-m3-8k:latest`) or restart the llama-server.
+   When the model is missing, or the log says it
    cannot embed a long chunk, make it as in
    [set up myelin](../tutorials/home-cloud-cluster.md#8-set-up-myelin-on-the-gpu-host).
 
@@ -84,7 +88,8 @@ models on CUDA on Linux and does not fall back either. The usual reasons:
    ```
 
    `distill_server.myelin_url` must name myelin's full surface, and
-   `distill_server.ollama_url` the Ollama that myelin embeds with. How myelin
+   `distill_server.embed_url` the endpoint that myelin embeds with
+   (`MYELIN_EMBED__URL` of its unit). How myelin
    is installed is in
    [set up myelin](../tutorials/home-cloud-cluster.md#8-set-up-myelin-on-the-gpu-host).
 

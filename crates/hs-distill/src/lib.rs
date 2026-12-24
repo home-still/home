@@ -4,7 +4,7 @@ pub mod chunker;
 pub mod cli;
 pub mod client;
 pub mod config;
-pub mod embed_device;
+pub mod embedder;
 pub mod error;
 pub mod event_watch;
 pub mod metadata;

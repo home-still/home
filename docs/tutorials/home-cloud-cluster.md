@@ -447,12 +447,13 @@ before it listens and names the address when it cannot.
 ## 9. Start the distill server
 
 The distill server cuts markdown into passages and stores them in a myelin
-server, which embeds them with a model that Ollama runs on the GPU. The
+server, which embeds them with a model that runs on the GPU. The
 distill server refuses work while that model is not on the GPU: there is no
 setting that makes it accept a CPU embedder.
 
-It needs the myelin server named by `distill_server.myelin_url` and Ollama at
-`distill_server.ollama_url` to be running first. Install the server:
+It needs the myelin server named by `distill_server.myelin_url`, and the endpoint
+myelin embeds with, named by `distill_server.embed_url` (by default the Ollama
+at `http://localhost:11434/v1`), to be running first. Install the server:
 
 ```sh
 hs serve distill --install

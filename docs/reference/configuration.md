@@ -309,7 +309,8 @@ The distill server (`hs serve distill`, `hs-distill-server`). The server refuses
 | `chunk_overlap` | `100` | Token overlap between chunks; smaller than `chunk_max_tokens`. |
 | `llm_metadata` | `false` | Extract keywords and topics with Ollama. A failed call fails that document. |
 | `metadata_model` | `llama3.2:latest` | Ollama model for metadata. Must be non-empty when `llm_metadata` is `true`. |
-| `ollama_url` | `http://localhost:11434` | Ollama URL including the port. Ollama runs the embedding model behind myelin: the server asks it where that model is loaded, and calls it for metadata when `llm_metadata` is `true`. |
+| `embed_url` | `http://localhost:11434/v1` | OpenAI-compatible endpoint that makes myelin's vectors, up to and including `/v1`: the same URL myelin has (`MYELIN_EMBED__URL`). An Ollama has one, and so has a `llama-server --embedding`. The server asks it for one long embedding at start-up and before every index, to prove that `bge-m3-8k:latest` reads a chunk to its end and as fast as a GPU does. |
+| `ollama_url` | `http://localhost:11434` | Ollama URL including the port, called for metadata when `llm_metadata` is `true`. |
 | `ollama_timeout_secs` | `120` | Upper bound on one call to Ollama; at least 1. |
 
 A key the server no longer has, such as `collection_name`, `collections`, `qdrant_url` or an `embedding.*` or `hnsw.*` key, has no effect; the server logs a warning when one is set.
