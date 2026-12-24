@@ -36,6 +36,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Between two tries to run a staged binary that is still open elsewhere.
+const BUSY_RETRY: Duration = Duration::from_millis(5);
 
 /// Server binaries that have no `--version` flag (running them with it errors
 /// or starts a server); their staged file is scanned for the version string.
@@ -482,6 +484,27 @@ fn extract_zip(
 
 // ── Version verification ────────────────────────────────────────
 
+/// Runs a file that was written a moment ago. A child that another thread of
+/// this process forked in that moment holds the write handle until it execs,
+/// and until then the kernel refuses to run the file (ETXTBSY). It is never
+/// opened for writing again, so the wait ends with that exec.
+async fn spawn_once_closed(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    let until = tokio::time::Instant::now() + VERSION_TIMEOUT;
+    loop {
+        match command.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(BUSY_RETRY).await;
+            }
+            spawned => return spawned,
+        }
+    }
+}
+
 async fn verify_staged_version(staged: &Path, binary: &str, tag: &str) -> Result<()> {
     let want = tag.strip_prefix('v').unwrap_or(tag);
     if NO_VERSION_FLAG.contains(&binary) {
@@ -491,13 +514,15 @@ async fn verify_staged_version(staged: &Path, binary: &str, tag: &str) -> Result
         return Ok(());
     }
 
-    let mut child = tokio::process::Command::new(staged)
+    let mut command = tokio::process::Command::new(staged);
+    command
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let mut child = spawn_once_closed(&mut command)
+        .await
         .with_context(|| format!("failed to run {} --version", staged.display()))?;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let run = tokio::time::timeout(VERSION_TIMEOUT, async {
@@ -665,10 +690,6 @@ mod tests {
     const WIN_TARGET: &str = "x86_64-pc-windows-msvc";
     const TAG: &str = "v0.0.1-rc.358";
 
-    /// Serializes installs: exec of a just-written file races with forks in
-    /// sibling tests (ETXTBSY) otherwise.
-    static EXEC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     fn reporter() -> Arc<dyn Reporter> {
         Arc::new(hs_common::reporter::SilentReporter)
     }
@@ -773,7 +794,6 @@ mod tests {
 
     #[tokio::test]
     async fn checksum_mismatch_installs_nothing_and_leaves_no_temp_files() {
-        let _g = EXEC_LOCK.lock().await;
         let archive = tar_gz(&[("hs", &script("hs 0.0.1-rc.358"))]);
         let name = format!("hs-{TAG}-{TARGET}.tar.gz");
         let mut fx = Fixture::new();
@@ -832,7 +852,6 @@ mod tests {
 
     #[tokio::test]
     async fn version_mismatch_is_rejected_before_rename_and_old_binary_untouched() {
-        let _g = EXEC_LOCK.lock().await;
         let archive = tar_gz(&[("hs", &script("hs 0.0.1-rc.1"))]);
         let name = format!("hs-{TAG}-{TARGET}.tar.gz");
         let mut fx = Fixture::new();
@@ -852,8 +871,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_staged_binary_still_open_elsewhere_is_run_once_it_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("hs");
+        std::fs::write(&staged, script("hs 0.0.1-rc.358")).unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&staged)
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(writer);
+        });
+        verify_staged_version(&staged, "hs", TAG).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn success_installs_0755_binary_reporting_the_tag_version() {
-        let _g = EXEC_LOCK.lock().await;
         let archive = tar_gz(&[("hs", &script("hs 0.0.1-rc.358"))]);
         let name = format!("hs-{TAG}-{TARGET}.tar.gz");
         let mut fx = Fixture::new();
@@ -935,7 +970,6 @@ mod tests {
 
     #[tokio::test]
     async fn oversize_download_is_rejected_by_header_and_by_stream() {
-        let _g = EXEC_LOCK.lock().await;
         let name = format!("hs-{TAG}-{TARGET}.tar.gz");
         let big = vec![7u8; 64 * 1024];
         for (announce, omit) in [(Some(10 * 1024 * 1024), false), (None, true)] {
@@ -1010,7 +1044,6 @@ mod tests {
 
     #[tokio::test]
     async fn windows_target_installs_from_zip_with_stand_in_exe() {
-        let _g = EXEC_LOCK.lock().await;
         let archive = zip_bytes(&[("hs.exe", &script("hs 0.0.1-rc.358"))]);
         let name = format!("hs-{TAG}-{WIN_TARGET}.zip");
         let mut fx = Fixture::new();
@@ -1087,7 +1120,6 @@ mod tests {
 
     #[tokio::test]
     async fn hanging_version_probe_is_killed_after_timeout() {
-        let _g = EXEC_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("hs");
         std::fs::write(&p, "#!/bin/sh\nexec sleep 60\n").unwrap();
